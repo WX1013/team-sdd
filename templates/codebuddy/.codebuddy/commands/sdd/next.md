@@ -11,3 +11,10 @@ disable-model-invocation: true
 为 `$1` 先调用 `mcp__team-sdd__sdd_get_context`，再调用 `mcp__team-sdd__sdd_next`。仅使用返回的 adapter 渲染并遵循 `skillRuntime.instructions`。指令中的 `superpowers:<name>` 打开当前项目 Agent 已安装的同名 Skill 正文，并先遵守其中「与 Team SDD 的衔接」。将工具响应仅作为内部结构化数据处理。面向用户的内容必须使用简体中文；不得展示原始 JSON、MCP 响应包络或 Core 结果原文。保留 Delivery/Spec ID、状态枚举和错误码。
 
 向用户展示当前活动、阻塞项、推荐动作和下一条可执行的快捷指令；如失败，展示错误码、中文原因和建议操作。只能写入 Context 返回的产物路径。产物完成后调用 `mcp__team-sdd__sdd_submit_artifact`。Do not directly change `.sdd`, Delivery metadata, approvals, or Event Log files.
+
+
+## 执行阶段衔接
+
+执行选择、原生流程和固定独立审查由 Core 返回的 Context/skillRuntime.instructions 统一定义；不要在适配器中另设策略。选择需要人工确认时，取得授权后调用 sdd_select_execution。提交检查时，如实传递宿主 capabilities.subagents；审查记录格式与阻塞处理以 Context 为准。
+
+调用 sdd_get_context 与 sdd_next 时传递同一份真实 capabilities（未声明不等于 false），避免两次解析采用不同实现委派。

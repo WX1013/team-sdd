@@ -32,7 +32,7 @@ NPM_CONFIG_CACHE=/private/tmp/zbp-sdd-npm-cache npm run pack:check
 
 ## 配置与兼容性
 
-`.sdd/config.yaml` 的 `checks` 是固定可信基线，禁止开放成任意 Shell 命令。`logical_skills` 只允许覆盖既有 PRD 路由的同一 Provider 与允许的 Skill 子集。修改配置 Schema、默认路由或 Gate 契约时，需要同时更新 README、运行时测试和相应 Gate 测试。
+`.sdd/config.yaml` 的 `checks` 是固定可信基线，禁止开放成任意 Shell 命令。`logical_skills` 只允许覆盖既有 PRD 路由的同一 Provider 与允许的 Skill 子集（implementation 包含 executing-plans）；native 方法由 Runtime 直接提供指令，不伪造已安装 Skill。执行选择保存在 Delivery，独立审查是固定要求，不能被 method 或 delegation 关闭。修改配置 Schema、默认路由或 Gate 契约时，需要同时更新 README、运行时测试和相应 Gate 测试。
 
 ## CI 与 Git Hook
 

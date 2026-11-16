@@ -61,7 +61,7 @@ describe('project Agent installer', () => {
     const root = await createRoot();
     const outside = await createRoot();
     const installer = createProjectAgentInstaller();
-    await symlink(outside, join(root, '.claude'));
+    await symlink(outside, join(root, '.claude'), process.platform === 'win32' ? 'junction' : 'dir');
 
     await expect(installer.sync({ root, agents: ['claude'] })).rejects.toMatchObject({ code: 'AGENT_PATH_UNSAFE' });
     await writeFile(join(root, '.mcp.json'), JSON.stringify({ mcpServers: { 'team-sdd': { command: 'other' } } }));

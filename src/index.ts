@@ -21,7 +21,7 @@ export { createProjectAgentInstaller, parseAgentSelection } from './agents/index
 export { requirementSkill } from './skills/requirement.js';
 export { technicalDesignSkill } from './skills/technical-design.js';
 export { specSplitSkill } from './skills/spec-split.js';
-export type { CreateSpecPackInput, DoctorResult, InspectionResult, RepairResult, SddService, SubmissionResult, SubmitArtifactInput } from './workflow/service.js';
+export type { SelectExecutionInput, CreateSpecPackInput, DoctorResult, InspectionResult, RepairResult, SddService, SubmissionResult, SubmitArtifactInput } from './workflow/service.js';
 export type { AuditFinding, AuditResult, VerifyMode } from './audit/types.js';
 export type { ProjectConfig, ProjectExecutionStrategy } from './config/project-config.js';
 export type { AgentContext } from './runtime/agent-context.js';
@@ -32,6 +32,9 @@ export type { ResolvedSkillRuntime, SkillAdapter } from './runtime/skill-runtime
 export type { AgentName, AgentSelection, ProjectAgentInstaller, ProjectAgentSyncResult } from './agents/index.js';
 export type { SkillDefinition, TemplateArtifactKind, TemplateInput } from './skills/types.js';
 export type {
+  DeliveryExecution,
+  ExecutionMethod,
+  ExecutionDelegation,
   Approval,
   DeliveryId,
   DeliveryMetadata,

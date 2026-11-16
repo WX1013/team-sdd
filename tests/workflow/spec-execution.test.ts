@@ -3,13 +3,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { designPath, requirementPath, specDirectory } from '../../src/artifacts/artifact-store.js';
+import { independentReviewClause } from '../../src/runtime/review-policy.js';
 import { createSddService } from '../../src/workflow/service.js';
 
 const roots: string[] = [];
-const validSpec = '# Spec\n\n## Goal\n\nRecords\n\n## Requirement Sources\n\nBaseline\n\n## Scope\n\nRecords\n\n## Out of Scope\n\nNone\n\n## Acceptance Criteria\n\n- AC-001 Create record\n\n## Dependencies\n\nNone\n\n## Constraints\n\nNone\n\n## Expected Impact\n\nLocal';
+const validSpecBase = '# Spec\n\n## Goal\n\nRecords\n\n## Requirement Sources\n\nBaseline\n\n## Scope\n\nRecords\n\n## Out of Scope\n\nNone\n\n## Acceptance Criteria\n\n- AC-001 Create record\n\n## Dependencies\n\nNone\n\n## Constraints\n\nNone\n\n## Expected Impact\n\nLocal';
+const validSpec = validSpecBase.replace('## Constraints\n\nNone', '## Constraints\n\n' + independentReviewClause);
 const validDesign = '# Design\n\n## System Boundary\n\nLocal service\n\n## Overall Architecture\n\nSingle module\n\n## Module Design\n\nWorkflow service\n\n## Data Model\n\nDelivery metadata\n\n## API\n\nCLI\n\n## Core Flow\n\nApproved submissions\n\n## Permissions\n\nHuman approvals\n\n## Error Handling\n\nStructured findings\n\n## Performance\n\nLocal files\n\n## Security\n\nValidated paths\n\n## Observability\n\nEvent log\n\n## Deployment\n\nPackage install\n\n## Compatibility / Migration\n\nNone\n\n## Test Strategy\n\nIntegration tests\n\n## Technical Risks\n\nArtifact drift\n\n## Requirement Coverage\n\nNo stable requirement identifiers are present.';
 const validPlan = '# Plan\n\n### Task 1: Create record\n\nCovers AC-001\n\n#### Test\n\n- [ ] unit test\n\n#### Implementation\n\n- [ ] create record\n\n#### Verification\n\n- [ ] npm test';
-const validCheck = '# Check\n\n## Automated Verification\n\nTests PASS\nBuild PASS\nStatic Checks PASS\n\n## Acceptance Criteria\n\n- AC-001 PASS\n\n## Code Review\n\nCritical Issues: 0\nImportant Issues: 0\n\n## Fresh Verification Evidence\n\nCommand: npm test\nOccurred At: 2026-08-19T00:00:00Z\nResult: PASS';
+const validCheckBase = '# Check\n\n## Automated Verification\n\nTests PASS\nBuild PASS\nStatic Checks PASS\n\n## Acceptance Criteria\n\n- AC-001 PASS\n\n## Code Review\n\nCritical Issues: 0\nImportant Issues: 0\n\n## Fresh Verification Evidence\n\nCommand: npm test\nOccurred At: 2026-08-19T00:00:00Z\nResult: PASS';
+
+const validCheck = validCheckBase + '\n\n## Independent Review\n\nReviewer: independent-subagent test-reviewer\nReviewed Version: fixture-revision\nScope: SP-001 requirements and implementation\nDispatch: test-host-record\nResult: PASS\nBlocking Issues: 0\nRe-review: No blocking fixes required';
 
 async function createRoot(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'team-sdd-execution-'));
@@ -19,6 +23,7 @@ async function createRoot(): Promise<string> {
 
 async function setupExecution(service: ReturnType<typeof createSddService>, root: string): Promise<void> {
   await service.createDelivery({ id: 'DLV-001', title: 'Records', type: 'FEATURE_CHANGE' });
+  await service.selectExecution({ deliveryId: 'DLV-001', method: 'native', delegation: 'inline', selectedBy: 'developer' });
   await service.decideDesign({ deliveryId: 'DLV-001', required: false, reason: 'Small change', approvedBy: 'reviewer' });
   const requirement = requirementPath(root, 'DLV-001');
   await mkdir(join(requirement, '..'), { recursive: true });
@@ -33,7 +38,7 @@ async function setupExecution(service: ReturnType<typeof createSddService>, root
 }
 
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })));
 });
 
 describe('Spec execution submission', () => {
@@ -115,6 +120,7 @@ describe('Spec execution submission', () => {
     await service.approve({ deliveryId: 'DLV-001', artifact: 'design', approvedBy: 'wangxin' });
     await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'design' });
     await service.createSpecPack({ deliveryId: 'DLV-001', id: 'SP-001', title: 'Records', acceptanceCriteria: ['AC-001'] });
+    await service.selectExecution({ deliveryId: 'DLV-001', method: 'native', delegation: 'inline', selectedBy: 'developer' });
     const directory = specDirectory(root, 'DLV-001', 'SP-001');
     await writeFile(join(directory, 'spec.md'), validSpec);
     await service.approve({ deliveryId: 'DLV-001', artifact: 'spec', approvedBy: 'wangxin' });
@@ -136,5 +142,5 @@ describe('Spec execution submission', () => {
     const deliveryCheckIndex = events.findIndex((event) => event.type === 'delivery.transitioned' && event.previousState === 'EXECUTION' && event.nextState === 'CHECK');
     expect(deliveryCheckIndex).toBeGreaterThan(specDoneIndex);
     await expect(service.verifyRepository({ mode: 'ci' })).resolves.toEqual({ ok: true, findings: [] });
-  });
+  }, 20000);
 });

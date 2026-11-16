@@ -165,54 +165,69 @@ npx sdd doctor
 
 Requirement、Design、Spec 的审批均绑定当前产物的 SHA-256 hash。审批后修改文件会自动使审批失效，必须重新审批。`delivery.yaml` 和 `.sdd/events/*.jsonl` 是 Engine 管理的事实记录；不要手工修改它们。
 
-### 执行策略
+### 执行选择与独立审查
 
-项目配置位于 `.sdd/config.yaml`。执行策略决定 `next` 为当前 Agent 推荐内联执行还是子 Agent 执行：
+Requirement、Design 保持原流程。进入执行前，开发者为每个 Delivery 明确选择一次：
+
+| 选项 | 值 | 含义 |
+|---|---|---|
+| 方法 method | superpowers / native | 使用 Superpowers 方法，或直接按 Core 提供的原生计划、实现、检查指令执行 |
+| 实现委派 delegation | inline / subagent / auto | 当前模型实现、要求子智能体实现，或按宿主能力选择；仅影响实现，不关闭独立审查 |
+
+项目默认值位于 `.sdd/config.yaml`；它们用于推荐，不能替代开发者为 Delivery 作出选择。Delivery 的已记录选择优先于之后的项目配置，并在本次交付中保持固定；相同选择重复提交不重复记事件。
 
 ```bash
-npx sdd config show
-npx sdd config set execution.strategy auto
+npx sdd config set execution.method native
+npx sdd config set execution.delegation inline
+npx sdd execution select DLV-001 --method native --delegation inline --by "开发者"
 ```
 
-| 策略 | 行为 |
-|---|---|
-| `auto` | Agent 支持 subagent 时使用子 Agent，否则在当前会话内执行。 |
-| `inline` | 始终在当前 Agent 会话内执行。 |
-| `subagent` | 强制要求子 Agent；当前 Agent 不支持时，`next` 会明确阻塞。 |
-
-### Logical Skills 与固定检查
-
-可选 `logical_skills` 只能在 PRD 规定的 Provider/Skill 组合内调整，不能接入任意外部命令或 Skill。以下示例把实现阶段限定为 TDD：
+日常仍使用 `/sdd-next` 或 `/sdd:next`。Agent 在 PLAN 前说明推荐、取得开发者选择，再通过 `sdd_select_execution` 保存。旧配置键 `execution.strategy` 仍作为 delegation 的兼容别名读取和设置；写回采用 method/delegation。
 
 ```yaml
 version: 1
 execution:
-  strategy: auto
-
-logical_skills:
-  implementation:
-    provider: superpowers
-    skills:
-      - test-driven-development
-
+  method: superpowers
+  delegation: inline
 checks:
   test: [npm, test]
   typecheck: [npm, run, typecheck]
   build: [npm, run, build]
 ```
 
-默认路由为：
+**独立审查是固定要求。** 一个 Spec 完成实现、自查和运行验证后，派发独立子智能体，集中审查需求符合性、代码质量和适用的兼容性。修复阻塞问题后复审；不因模块简单、原生方法或 inline 实现而省略。实现派发可以是 0，审查派发至少每 Spec 一次，两者分别说明。Delivery Check 汇总各 Spec 记录，重点验证本方集成、回归及交付验收。
 
-| 逻辑阶段 | Provider / Skill |
-|---|---|
-| Requirement | `team-sdd / requirement` |
-| Technical Design | `team-sdd / technical-design` |
-| Spec Split | `team-sdd / spec-split` |
-| Implementation Plan | `superpowers / writing-plans` |
-| Implementation | `superpowers / test-driven-development`、`subagent-driven-development` |
-| Verification | `superpowers / requesting-code-review`、`verification-before-completion` |
+Spec 模板在 Constraints 中提供固定独立审查条款，门禁要求保留该正文，并使用原有整组正文 hash 审批；修改条款或其他 Spec 内容后须重新批准。执行中的 PLAN/CHECK 也校验当前 Spec 批准。切勿把执行元数据当成已经批准的正文。
 
-`checks` 是固定可信基线：`npm test`、`npm run typecheck`、`npm run build`。不能通过项目配置改成任意 Shell 命令。
+每个 Spec 的 check.md 除既有测试、构建、静态检查、AC、审查和新鲜验证证据，还必须包含：
+
+```markdown
+## Independent Review
+
+Reviewer: independent-subagent <真实审查者标识>
+Reviewed Version: <所审查的提交、工作树快照或其他可定位版本>
+Scope: <本 Spec 的实现、需求和兼容性审查范围>
+Dispatch: <真实宿主调用标识或可查询记录引用>
+Result: PASS
+Blocking Issues: 0
+Re-review: <修复后的复审经过，或说明没有阻塞修复>
+```
+
+这些是记录格式示例，不是已执行证据。真实审查后再填写。代码更改后应审查对应新版本。Core 校验报告完整性并固定接受报告的 hash，不认证宿主实际派发、代码版本真实性或业务正确性；不得把自报文本当成强证明。宿主显式不支持子智能体时 Context/提交明确阻塞；未声明能力记为 unknown，不捏造能力或统计。无法得到调用次数时，次数记 unknown，但仍需真实的审查记录引用。
+
+Core 不启动智能体，不提供强制 token/派发预算。总派发次数和最大并发应分别说明，复审也按真实过程记录。宿主未来提供统计时再据实接入。
+
+足够小的需求允许只有一个 Spec；Spec/Plan 引用需求和设计，只写本包范围、AC、步骤、测试意图和验证，避免复制完整设计或预写整份实现。前后端可能由不同开发者负责：本方完成、契约兼容证据、对端真实联调分别记录；仅已批准 AC 明确包含的真实联调才阻塞本方完成，Mock 通过不得冒充真实联调。
+
+历史 DONE 交付及其批准、事件不被重写，无新审查标记的历史已完成 Spec 审查情况为未知。仍在 SPEC/执行中的未完成 Spec 必须补上正文审查条款、取得当前批准、记录执行选择并完成独立审查。新通过的报告 hash 会持续接受审计，删除或修改已接受报告将被报告为过期。
+
+### Logical Skills 与固定检查
+
+默认 Requirement/Design/Spec Split 继续使用 Team SDD。Superpowers 方法使用 writing-plans、TDD；inline 实现将 subagent-driven-development 替换为 executing-plans。统一衔接规则要求按整个 Spec 集中审查，不启动逐微任务重复审查。native 方法直接提供原生指令，不依赖未安装的 native-* Skill。
+
+`logical_skills` 仍只允许指定 Provider/Skill 组合内的子集，implementation 另允许 PRD 已定义的 executing-plans。移除某个 Superpowers 审查 Skill 不会移除固定的独立审查要求。
+
+`checks` 仍固定为 `npm test`、`npm run typecheck`、`npm run build`，不开放任意 Shell 命令。非 Node 项目需在这些 npm scripts 中接入项目实际检查。
 
 ### 团队诊断、Git Hook 与 CI
 

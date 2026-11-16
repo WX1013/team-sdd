@@ -34,9 +34,11 @@ describe('Team SDD stdio MCP server', () => {
     try {
       const tools = await client.listTools();
       expect(tools.tools.map(({ name }) => name)).toEqual(expect.arrayContaining([
-        'sdd_new', 'sdd_status', 'sdd_next', 'sdd_verify', 'sdd_approve', 'sdd_submit_artifact', 'sdd_get_context',
+        'sdd_select_execution', 'sdd_new', 'sdd_status', 'sdd_next', 'sdd_verify', 'sdd_approve', 'sdd_submit_artifact', 'sdd_get_context',
       ]));
 
+      const selected = await client.callTool({ name: 'sdd_select_execution', arguments: { root, deliveryId: 'DLV-001', method: 'native', delegation: 'inline', selectedBy: 'developer' } });
+      expect(JSON.stringify(selected)).toContain('true');
       const result = await client.callTool({ name: 'sdd_status', arguments: { root, deliveryId: 'DLV-001' } });
       const content = (result as { content: Array<{ type: string; text?: string }> }).content;
       const text = content.find((item) => item.type === 'text');

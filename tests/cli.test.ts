@@ -68,7 +68,7 @@ describe('sdd CLI', () => {
     const result = await runCli(['agent', 'context', 'DLV-001', '--json', '--subagents', '--skills', '--worktrees', '--mcp'], root);
 
     expect(result.exitCode).toBe(0);
-    expect(JSON.parse(result.stdout)).toMatchObject({ execution: 'subagent', logicalSkill: 'requirement-analysis' });
+    expect(JSON.parse(result.stdout)).toMatchObject({ execution: 'inline', logicalSkill: 'requirement-analysis' });
   });
 
   it('explains a disabled file-write capability in prompt output', async () => {

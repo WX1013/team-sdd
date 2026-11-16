@@ -49,7 +49,7 @@ async function runGit(root: string, args: string[]): Promise<GitResult> {
 }
 
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })));
 });
 
 describe('Git Hook protocol', () => {
@@ -67,5 +67,5 @@ describe('Git Hook protocol', () => {
 
     expect(attempt.exitCode).not.toBe(0);
     expect(`${attempt.stdout}\n${attempt.stderr}`).toContain('EVENT_LOG_INVALID');
-  });
+  }, 20000);
 });

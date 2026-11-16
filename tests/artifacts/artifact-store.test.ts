@@ -18,7 +18,7 @@ afterEach(async () => {
 
 describe('artifact store', () => {
   it('uses the canonical requirement artifact path', () => {
-    expect(requirementPath('/repo', 'DLV-001')).toBe('/repo/sdd/deliveries/DLV-001/requirement.md');
+    expect(requirementPath('/repo', 'DLV-001')).toBe(join('/repo', 'sdd', 'deliveries', 'DLV-001', 'requirement.md'));
   });
 
   it('invalidates an approval hash when artifact content changes', async () => {

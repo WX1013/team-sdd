@@ -23,3 +23,8 @@ Use the Team SDD MCP server as the workflow authority. The server owns workflow 
 - Use `sdd_get_context` again whenever the Delivery state changes, before starting the next activity.
 
 If a tool returns `{ ok: false, error }`, report the error and correct its input or workspace condition. Do not treat it as a Gate finding or invent a state transition.
+
+
+## 执行阶段衔接
+
+执行选择、原生流程和固定独立审查由 Core 返回的 Context/skillRuntime.instructions 统一定义；不要在适配器中另设策略。选择需要人工确认时，取得授权后调用 sdd_select_execution。提交检查时，如实传递宿主 capabilities.subagents；审查记录格式与阻塞处理以 Context 为准。

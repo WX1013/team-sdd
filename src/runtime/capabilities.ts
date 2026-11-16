@@ -29,3 +29,15 @@ export function executionStrategyFor(capabilities: AgentCapabilities): Execution
 export function capabilityGapsFor(capabilities: AgentCapabilities): string[] {
   return (['shell', 'fileRead', 'fileWrite'] as const).filter((capability) => !capabilities[capability]);
 }
+
+/**
+ * Whether the mandatory independent Spec review can run. A host that never declares the
+ * capability is `unknown`, not `unsupported`: Core must not invent a blocker for a capability
+ * the caller simply did not report.
+ */
+export type ReviewCapability = 'supported' | 'unsupported' | 'unknown';
+
+export function reviewCapabilityFor(declared: Partial<AgentCapabilities> | undefined): ReviewCapability {
+  if (!declared || declared.subagents === undefined) return 'unknown';
+  return declared.subagents ? 'supported' : 'unsupported';
+}

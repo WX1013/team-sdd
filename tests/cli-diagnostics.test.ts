@@ -28,7 +28,7 @@ async function createDelivery(root: string): Promise<void> {
 }
 
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })));
 });
 
 describe('diagnostic CLI commands', () => {
@@ -104,7 +104,7 @@ describe('diagnostic CLI commands', () => {
       exitCode: 0,
       stdout: expect.stringContaining('CI repository verification passed'),
     });
-  });
+  }, 20000);
 
   it('rejects Hook and CI verification together', async () => {
     const root = await createRoot();
@@ -191,12 +191,12 @@ describe('diagnostic CLI commands', () => {
     const updated = await runCli(['config', 'set', 'execution.strategy', 'subagent'], root);
 
     expect(shown.exitCode).toBe(0);
-    expect(shown.stdout).toContain('execution.strategy: auto');
+    expect(shown.stdout).toContain('execution.delegation: auto');
     expect(updated.exitCode).toBe(0);
-    expect(updated.stdout).toContain('execution.strategy: subagent');
+    expect(updated.stdout).toContain('execution.delegation: subagent');
     await expect(createSddService({ root }).getConfig()).resolves.toEqual({
       version: 1,
-      execution: { strategy: 'subagent' },
+      execution: { method: 'superpowers', delegation: 'subagent' },
       checks: {
         test: ['npm', 'test'],
         typecheck: ['npm', 'run', 'typecheck'],
@@ -212,7 +212,7 @@ describe('diagnostic CLI commands', () => {
     const result = await runCli(['config', 'set', 'checks.test', 'subagent'], root);
 
     expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain('Only execution.strategy can be changed');
+    expect(result.stderr).toContain('Use execution.method');
   });
 
   it('rejects an unsupported execution strategy at the CLI boundary without changing configuration', async () => {

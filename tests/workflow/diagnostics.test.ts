@@ -47,7 +47,7 @@ describe('Team SDD diagnostics and bounded repair', () => {
     );
   });
 
-  it('re-inspects the Hook after local Git configuration fails during doctor fix', async () => {
+  it.skipIf(process.platform === 'win32')('re-inspects the Hook after local Git configuration fails during doctor fix (POSIX shim)', async () => {
     const root = await createRoot();
     const tools = join(root, 'tools');
     await mkdir(tools);
@@ -83,7 +83,7 @@ exit 2
 
     await expect(createSddService({ root }).init()).resolves.toEqual({ ok: true });
 
-    await expect(readFile(join(root, '.sdd/config.yaml'), 'utf8')).resolves.toContain('strategy: auto');
+    await expect(readFile(join(root, '.sdd/config.yaml'), 'utf8')).resolves.toContain('delegation: auto');
     await expect(access(join(root, '.githooks/pre-commit'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
@@ -110,7 +110,7 @@ exit 2
 
     const expectedConfig = {
       version: 1,
-      execution: { strategy: 'subagent' },
+      execution: { method: 'superpowers', delegation: 'subagent' },
       checks: {
         test: ['npm', 'test'],
         typecheck: ['npm', 'run', 'typecheck'],
@@ -304,7 +304,7 @@ exit 2
   it('rejects symlinked repair ancestors before creating any outside directory', async () => {
     const root = await createRoot();
     const outside = await createRoot();
-    await symlink(outside, join(root, 'sdd'));
+    await symlink(outside, join(root, 'sdd'), process.platform === 'win32' ? 'junction' : 'dir');
 
     await expect(createSddService({ root }).repair({ deliveryId: 'DLV-001', apply: true }))
       .rejects.toMatchObject({ name: 'DomainError', code: 'REPAIR_PATH_UNSAFE' });

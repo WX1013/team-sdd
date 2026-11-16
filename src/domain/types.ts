@@ -14,6 +14,17 @@ export type DesignDecision = {
   recommendation: DesignRecommendation;
   impacts: readonly DesignImpact[];
 };
+export const executionMethods = ['superpowers', 'native'] as const;
+export type ExecutionMethod = (typeof executionMethods)[number];
+export const executionDelegations = ['auto', 'inline', 'subagent'] as const;
+export type ExecutionDelegation = (typeof executionDelegations)[number];
+export type DeliveryExecution = {
+  method: ExecutionMethod;
+  delegation: ExecutionDelegation;
+  selectedBy: string;
+  selectedAt: string;
+  reason?: string;
+};
 export type DeliveryState =
   | 'REQUIREMENT'
   | 'DESIGN'
@@ -39,6 +50,8 @@ export type SpecSummary = {
   state: SpecState;
   dependencies: SpecId[];
   acceptanceCriteria: string[];
+  /** Hash of the accepted review report; absent on historical completed Specs, whose review is unknown. */
+  reviewCheckHash?: `sha256:${string}`;
 };
 
 export type DeliveryMetadata = {
@@ -47,6 +60,7 @@ export type DeliveryMetadata = {
   type: DeliveryType;
   state: DeliveryState;
   design?: { required: boolean; reason: string };
+  execution?: DeliveryExecution;
   approvals: Partial<Record<ApprovalArtifact, Approval>>;
   specs: SpecSummary[];
 };

@@ -2,6 +2,7 @@ import { validateRequiredSections, type ArtifactStore } from '../artifacts/artif
 import type { DeliveryMetadata, SpecId } from '../domain/types.js';
 import type { GateFinding, GateResult } from './types.js';
 import { coverageFindingIds, requirementIds } from './coverage.js';
+import { independentReviewClause, independentReviewErrors } from '../runtime/review-policy.js';
 
 type SpecGateInput = { delivery: DeliveryMetadata; artifacts: ArtifactStore };
 type PackGateInput = SpecGateInput & { specId: SpecId };
@@ -102,6 +103,9 @@ export async function evaluateSpecGate(input: SpecGateInput): Promise<GateResult
     for (const issue of validateRequiredSections(markdown, specSections)) {
       findings.push(finding('SPEC_CONTENT_INVALID', `${spec.id}: ${issue}`, `${spec.id}/spec.md`, 'Complete the Spec Pack content contract.'));
     }
+    if (spec.state !== 'DONE' && !section(markdown, 'Constraints').includes(independentReviewClause)) {
+      findings.push(finding('SPEC_REVIEW_CONSTRAINT_MISSING', `${spec.id} must include the mandatory independent review clause in Constraints.`, `${spec.id}/spec.md`, 'Copy the canonical review clause from the Spec template and request a current Spec approval.'));
+    }
     sourceText.push(section(markdown, 'Requirement Sources'));
     const deps = dependencies(markdown);
     for (const dependency of deps) {
@@ -139,7 +143,9 @@ export async function evaluateSpecGate(input: SpecGateInput): Promise<GateResult
 }
 
 export async function evaluatePlanGate(input: PackGateInput): Promise<GateResult> {
-  const findings: GateFinding[] = [];
+  const sourceGate = await evaluateSpecGate(input);
+  const findings: GateFinding[] = sourceGate.ok ? [] : [...sourceGate.findings];
+  if (!input.delivery.execution) findings.push(finding('EXECUTION_CHOICE_MISSING', 'Select the Delivery execution method and implementation delegation before planning.', 'delivery.yaml', 'Ask the developer once, then use sdd execution select or sdd_select_execution.'));
   const specSummary = input.delivery.specs.find((candidate) => candidate.id === input.specId);
   let spec = '';
   let plan = '';
@@ -202,10 +208,16 @@ export async function evaluateCheckGate(input: PackGateInput): Promise<GateResul
   } catch {
     return { ok: false, findings: [finding('SPEC_ARTIFACT_MISSING', 'Spec artifact is missing.', `${input.specId}/spec.md`, 'Create spec.md before submitting Check.')] };
   }
+  const sourceGate = await evaluateSpecGate(input);
   const requiredEvidence = ['Tests PASS', 'Build PASS', 'Static Checks PASS'];
   const findings = requiredEvidence
     .filter((evidence) => !check.includes(evidence))
     .map((evidence) => finding('CHECK_EVIDENCE_MISSING', `Check is missing evidence: ${evidence}.`, `${input.specId}/check.md`, `Record fresh ${evidence} evidence.`));
+  findings.push(...(sourceGate.ok ? [] : sourceGate.findings));
+  if (!input.delivery.execution) findings.push(finding('EXECUTION_CHOICE_MISSING', 'This Delivery has no recorded execution choice.', 'delivery.yaml', 'Ask the developer and use sdd execution select before completing the Spec.'));
+  for (const error of independentReviewErrors(check)) {
+    findings.push(finding('CHECK_INDEPENDENT_REVIEW_MISSING', error, `${input.specId}/check.md`, 'Run one independent Spec review, resolve blocking findings and record its real host reference and reviewed version.'));
+  }
   for (const criterion of acceptanceCriteria(spec)) {
     if (!new RegExp(`\\b${criterion}\\s+PASS\\b`, 'i').test(section(check, 'Acceptance Criteria'))) {
       findings.push(finding('CHECK_AC_UNCOVERED', `Check does not record ${criterion} PASS.`, `${input.specId}/check.md`, `Record fresh PASS evidence for ${criterion}.`));

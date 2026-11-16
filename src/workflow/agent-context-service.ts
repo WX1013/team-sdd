@@ -6,7 +6,7 @@ import type { DeliveryId } from '../domain/types.js';
 import type { SddService } from './service.js';
 
 export type AgentContextService = {
-  getContext(input: { deliveryId: DeliveryId; capabilities: AgentCapabilities }): Promise<AgentContext>;
+  getContext(input: { deliveryId: DeliveryId; capabilities?: Partial<AgentCapabilities> }): Promise<AgentContext>;
 };
 
 export function createAgentContextService(service: SddService): AgentContextService {
@@ -14,7 +14,7 @@ export function createAgentContextService(service: SddService): AgentContextServ
     async getContext(input): Promise<AgentContext> {
       const [{ delivery }, next, config] = await Promise.all([
         service.getStatus({ deliveryId: input.deliveryId }),
-        service.getNext({ deliveryId: input.deliveryId }),
+        service.getNext({ deliveryId: input.deliveryId, capabilities: input.capabilities }),
         service.getConfig().catch((error: unknown) => {
           if (error instanceof DomainError && error.code === 'INVALID_PROJECT_CONFIG' && error.message.includes('ENOENT')) {
             return defaultProjectConfig;
@@ -28,7 +28,7 @@ export function createAgentContextService(service: SddService): AgentContextServ
         artifacts: next.requiredArtifacts,
         blockers: next.blockers,
         capabilities: input.capabilities,
-        strategy: config.execution.strategy,
+        projectExecution: config.execution,
         logicalSkillOverrides: config.logicalSkills,
       });
     },

@@ -1,9 +1,19 @@
+import type { ExecutionDelegation, ExecutionMethod } from '../domain/types.js';
 import type { ProjectExecutionStrategy } from '../config/project-config.js';
 import type { GateFinding } from '../gates/types.js';
 import type { Activity } from './next-context.js';
 import { logicalSkillFor, type LogicalSkill } from './logical-skills.js';
 import type { AgentCapabilities, ExecutionStrategy } from './capabilities.js';
-import type { LogicalSkillRoute, LogicalSkillRoutes, SkillProvider } from './skill-routes.js';
+import { nativeExecutionInstructions, isNativeExecutionSkill, implementationDispatchInstruction, deliveryCheckInstructions } from './native-execution.js';
+import { independentReviewInstructions, requiresIndependentReview } from './review-policy.js';
+import { executionSelectionInstructions, type ExecutionChoiceSource } from './execution-choice.js';
+import {
+  defaultLogicalSkillRoutes,
+  effectiveRouteSkills,
+  nativeLogicalSkillRoutes,
+  type LogicalSkillRoutes,
+  type SkillProvider,
+} from './skill-routes.js';
 
 export type SkillAdapter = 'native-skill' | 'mcp' | 'prompt';
 
@@ -13,40 +23,54 @@ export type ResolvedSkillRuntime = {
   skills: readonly string[];
   adapter: SkillAdapter;
   execution: ExecutionStrategy;
+  method: ExecutionMethod;
+  delegation: ExecutionDelegation;
+  executionSource: ExecutionChoiceSource;
+  implementationDispatch: 'none' | 'allowed';
+  independentReviewRequired: boolean;
   instructions: readonly string[];
   blockers: readonly GateFinding[];
 };
 
 export type ResolveSkillRuntimeInput = {
   activity: Activity;
-  routes: LogicalSkillRoutes;
-  strategy: ProjectExecutionStrategy;
+  routes?: LogicalSkillRoutes;
+  /** Legacy name for the delegation axis, still accepted from existing project configuration. */
+  strategy?: ProjectExecutionStrategy;
+  method?: ExecutionMethod;
+  delegation?: ExecutionDelegation;
+  executionSource?: ExecutionChoiceSource;
+  specReview?: boolean;
+  deliveryCheck?: boolean;
   capabilities: AgentCapabilities;
 };
 
-function routeInstructions(route: LogicalSkillRoute): string[] {
-  return route.skills.map((skill) => `Invoke ${route.provider}:${skill}.`);
+function routeInstructions(provider: SkillProvider, skills: readonly string[]): string[] {
+  return skills.map((skill) => `Invoke ${provider}:${skill}.`);
 }
 
 export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSkillRuntime {
   const logicalSkill = logicalSkillFor(input.activity);
-  const route = input.routes[logicalSkill];
+  const method: ExecutionMethod = input.method ?? 'superpowers';
+  const delegation: ExecutionDelegation = input.delegation ?? input.strategy ?? 'auto';
+  const executionSource: ExecutionChoiceSource = input.executionSource ?? 'project';
+  const routes = method === 'native' ? nativeLogicalSkillRoutes : input.routes ?? defaultLogicalSkillRoutes;
+  const route = routes[logicalSkill];
   const blockers: GateFinding[] = [];
-  const execution: ExecutionStrategy = input.strategy === 'inline'
+  const execution: ExecutionStrategy = logicalSkill !== 'implementation' || delegation === 'inline'
     ? 'inline'
-    : input.strategy === 'subagent'
-      ? input.capabilities.subagents ? 'subagent' : 'inline'
-      : input.capabilities.subagents ? 'subagent' : 'inline';
-  if (input.strategy === 'subagent' && !input.capabilities.subagents) {
+    : input.capabilities.subagents ? 'subagent' : 'inline';
+  if (logicalSkill === 'implementation' && delegation === 'subagent' && !input.capabilities.subagents) {
     blockers.push({
       code: 'EXECUTION_STRATEGY_UNAVAILABLE',
       message: 'Project configuration requires subagent execution, but this Agent does not support subagents.',
       artifact: 'execution.strategy',
-      nextStep: 'Use an Agent with subagent capability or set execution.strategy to auto or inline.',
+      nextStep: 'Use an Agent with subagent capability or set execution.delegation to auto or inline.',
     });
   }
 
-  const adapter: SkillAdapter = input.capabilities.skills
+  const nativeExecution = method === 'native' && isNativeExecutionSkill(logicalSkill);
+  const adapter: SkillAdapter = nativeExecution ? 'prompt' : input.capabilities.skills
     ? 'native-skill'
     : input.capabilities.mcp
       ? 'mcp'
@@ -63,13 +87,32 @@ export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSk
     }
   }
 
+  const skills = method === 'native' ? [...route.skills] : effectiveRouteSkills(logicalSkill, route, execution);
+  const independentReviewRequired = input.specReview ?? requiresIndependentReview(input.activity);
+  const instructions = input.deliveryCheck ? [...deliveryCheckInstructions] : nativeExecution
+    ? nativeExecutionInstructions(logicalSkill, delegation)
+    : [
+        ...routeInstructions(route.provider, skills),
+        ...(logicalSkill === 'implementation' ? [implementationDispatchInstruction(execution === 'inline' ? 'inline' : delegation)] : []),
+        ...(isNativeExecutionSkill(logicalSkill) ? [
+          '与 Team SDD 的衔接：只产出 Context 指定路径的文件；不另起审批、平行设计或自动合并发布。按完整 Spec 集中独立审查，不按微任务启动重复审查者。',
+          '计划只写 AC 对应步骤、测试意图与验证，不预写完整实现；PLAN 由当前模型完成，独立实现审查留到整个 Spec 完成之后。',
+        ] : []),
+        ...(independentReviewRequired ? independentReviewInstructions : []),
+      ];
+
   return {
     logicalSkill,
     provider: route.provider,
-    skills: [...route.skills],
+    skills,
     adapter,
     execution,
-    instructions: routeInstructions(route),
+    method,
+    delegation,
+    executionSource,
+    implementationDispatch: delegation === 'inline' ? 'none' : 'allowed',
+    independentReviewRequired,
+    instructions: isNativeExecutionSkill(logicalSkill) && executionSource === 'project' && !input.deliveryCheck ? [...executionSelectionInstructions, ...instructions] : instructions,
     blockers,
   };
 }

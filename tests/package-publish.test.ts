@@ -8,7 +8,9 @@ import { describe, expect, it } from 'vitest';
 const execFileAsync = promisify(execFile);
 
 async function runNpmPackDryRun(): Promise<{ files: { path: string }[] }> {
-  const { stdout } = await execFileAsync('npm', [
+  const npmCli = process.env.npm_execpath;
+  const { stdout } = await execFileAsync(npmCli ? process.execPath : 'npm', [
+    ...(npmCli ? [npmCli] : []),
     '--cache', join(tmpdir(), 'zbp-sdd-npm-cache'), 'pack', '--dry-run', '--json',
   ]);
   return JSON.parse(stdout)[0] as { files: { path: string }[] };
@@ -49,7 +51,7 @@ describe('Nexus publish package', () => {
     ]));
     expect(paths).not.toContain('dist/src/cli.js');
     expect(paths).not.toContain('dist/package.json');
-  });
+  }, 20000);
 
   it('documents three-chapter onboarding for any project and every supported Agent', async () => {
     const readme = await readFile('README.md', 'utf8');

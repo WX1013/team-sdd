@@ -1,3 +1,4 @@
+import { buildAgentContext } from '../runtime/agent-context.js';
 import { access, lstat, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ArtifactStore, type ArtifactKind } from '../artifacts/artifact-store.js';
@@ -6,16 +7,16 @@ import type { AuditFinding, AuditResult } from '../audit/types.js';
 import { defaultProjectConfig, readProjectConfig, writeProjectConfig, type ProjectConfig, type ProjectExecutionStrategy } from '../config/project-config.js';
 import { DomainError } from '../domain/errors.js';
 import { transitionDelivery } from '../domain/transitions.js';
-import { designImpacts, parseDeliveryId, parseSpecId, type ApprovalArtifact, type DeliveryId, type DeliveryMetadata, type DeliveryType, type DesignDecision, type DesignImpact, type SpecId, type SpecSummary, type WorkflowEvent } from '../domain/types.js';
+import { designImpacts, parseDeliveryId, parseSpecId, type ApprovalArtifact, type DeliveryId, type DeliveryMetadata, type DeliveryType, type DesignDecision, type DesignImpact, type ExecutionMethod, type ExecutionDelegation, type SpecId, type SpecSummary, type WorkflowEvent } from '../domain/types.js';
 import { evaluateDesignGate, evaluateRequirementGate } from '../gates/requirements.js';
 import { evaluateCheckGate, evaluateDeliveryCheckGate, evaluatePlanGate, evaluateSpecGate } from '../gates/specs.js';
 import type { GateFinding, GateResult } from '../gates/types.js';
 import { inspectGitHook, installGitHook } from '../integrations/git-hook.js';
 import { agentNames, createProjectAgentInstaller, type AgentName, type AgentSelection } from '../agents/index.js';
 import { resolveActivity, type Activity } from '../runtime/next-context.js';
-import { defaultCapabilities } from '../runtime/capabilities.js';
-import { mergeLogicalSkillRoutes, defaultLogicalSkillRoutes } from '../runtime/skill-routes.js';
-import { resolveSkillRuntime, type ResolvedSkillRuntime } from '../runtime/skill-runtime.js';
+import { executionMethods, executionDelegations } from '../domain/types.js';
+import { reviewCapabilityFor, type AgentCapabilities } from '../runtime/capabilities.js';
+import type { ResolvedSkillRuntime } from '../runtime/skill-runtime.js';
 import { LocalDeliveryRepository, LocalEventRepository } from '../storage/local-repositories.js';
 
 export type DeliveryRef = { deliveryId: DeliveryId };
@@ -27,6 +28,7 @@ export type CreateDeliveryInput = {
 };
 export type AssessDesignInput = DeliveryRef & { impacts: readonly DesignImpact[]; reason: string };
 export type DecideDesignInput = DeliveryRef & { required: boolean; reason: string; approvedBy: string };
+export type SelectExecutionInput = DeliveryRef & { method: ExecutionMethod; delegation: ExecutionDelegation; selectedBy: string; reason?: string };
 export type ApproveInput = DeliveryRef & { artifact: ApprovalArtifact; approvedBy: string };
 export type CommandResult = { ok: true };
 export type StatusResult = { delivery: DeliveryMetadata };
@@ -50,6 +52,7 @@ export type RepairResult = { applied: boolean; actions: readonly string[]; findi
 export type SubmitArtifactInput = {
   deliveryId: DeliveryId;
   kind: ArtifactKind;
+  capabilities?: Partial<AgentCapabilities>;
   specId?: SpecId;
   evidence?: { tests?: string[]; build?: string; staticChecks?: string[]; integration?: string[]; regression?: string[]; deliveryAcceptance?: string[] };
 };
@@ -75,11 +78,13 @@ export type SddService = {
   createDelivery(input: CreateDeliveryInput): Promise<CommandResult>;
   assessDesign(input: AssessDesignInput): Promise<DesignDecision>;
   decideDesign(input: DecideDesignInput): Promise<CommandResult>;
+  selectExecution(input: SelectExecutionInput): Promise<CommandResult>;
+  setExecutionDefaults(input: { method?: ExecutionMethod; delegation?: ExecutionDelegation }): Promise<ProjectConfig>;
   createSpecPack(input: CreateSpecPackInput): Promise<CommandResult>;
   getStatus(input: DeliveryRef): Promise<StatusResult>;
   approve(input: ApproveInput): Promise<CommandResult>;
   submitArtifact(input: SubmitArtifactInput): Promise<SubmissionResult>;
-  getNext(input: DeliveryRef): Promise<NextResult>;
+  getNext(input: DeliveryRef & { capabilities?: Partial<AgentCapabilities> }): Promise<NextResult>;
   verify(input: DeliveryRef): Promise<VerificationResult>;
   verifyRepository(input: { mode: 'hook' | 'ci' }): Promise<AuditResult>;
   doctor(input?: { fix?: boolean }): Promise<DoctorResult>;
@@ -147,20 +152,16 @@ export function createSddService({ root, nodeVersion = process.versions.node }: 
     };
   }
 
-  async function nextFor(delivery: DeliveryMetadata): Promise<NextResult> {
+  async function nextFor(delivery: DeliveryMetadata, capabilities?: Partial<AgentCapabilities>): Promise<NextResult> {
     const verification = await evaluate(delivery);
     const config = await getProjectConfigOrDefault();
-    return {
-      activity: verification.activity,
-      requiredArtifacts: artifactForActivity(verification.activity, delivery),
+    const requiredArtifacts = artifactForActivity(verification.activity, delivery);
+    const context = buildAgentContext({
+      delivery, activity: verification.activity, artifacts: requiredArtifacts,
       blockers: verification.ok ? [] : verification.findings,
-      skillRuntime: resolveSkillRuntime({
-        activity: verification.activity,
-        routes: mergeLogicalSkillRoutes(config.logicalSkills ?? defaultLogicalSkillRoutes),
-        strategy: config.execution.strategy,
-        capabilities: defaultCapabilities,
-      }),
-    };
+      capabilities, projectExecution: config.execution, logicalSkillOverrides: config.logicalSkills,
+    });
+    return { activity: verification.activity, requiredArtifacts, blockers: context.blockers, skillRuntime: context.skillRuntime };
   }
 
   function diagnosticFinding(code: string, message: string, artifact: string, nextStep: string): AuditFinding {
@@ -285,6 +286,32 @@ function errorMessage(error: unknown): string {
       return { ok: true };
     },
 
+    async selectExecution(input): Promise<CommandResult> {
+      const delivery = await getDelivery(input.deliveryId);
+      if (!executionMethods.includes(input.method) || !executionDelegations.includes(input.delegation) || !input.selectedBy.trim()) {
+        throw new DomainError('EXECUTION_CHOICE_INVALID', 'A method, delegation and human selector are required.');
+      }
+      if (delivery.execution) {
+        if (delivery.execution.method === input.method && delivery.execution.delegation === input.delegation) return { ok: true };
+        throw new DomainError('EXECUTION_ALREADY_SELECTED', 'This Delivery already has its execution choice.');
+      }
+      if (delivery.state === 'DONE' || delivery.state === 'CHECK') throw new DomainError('EXECUTION_SELECTION_NOT_ALLOWED', 'Select before completing implementation.');
+      const execution = { method: input.method, delegation: input.delegation, selectedBy: input.selectedBy.trim(), selectedAt: new Date().toISOString(), ...(input.reason ? { reason: input.reason } : {}) };
+      await deliveries.save({ ...delivery, execution });
+      await events.append({ type: 'execution.selected', deliveryId: delivery.id, occurredAt: execution.selectedAt, metadata: { ...execution, actorType: 'human' } });
+      return { ok: true };
+    },
+
+    async setExecutionDefaults(input): Promise<ProjectConfig> {
+      if ((input.method !== undefined && !executionMethods.includes(input.method)) || (input.delegation !== undefined && !executionDelegations.includes(input.delegation))) {
+        throw new DomainError('EXECUTION_CHOICE_INVALID', 'Unsupported execution defaults.');
+      }
+      const current = await readProjectConfig(root);
+      const updated: ProjectConfig = { ...current, execution: { ...current.execution, ...input } };
+      await writeProjectConfig(root, updated);
+      return updated;
+    },
+
     async createSpecPack(input): Promise<CommandResult> {
       const delivery = await getDelivery(input.deliveryId);
       if (delivery.state !== 'SPEC') throw new DomainError('SPEC_CREATION_NOT_ALLOWED', 'Spec Packs can only be created while Delivery state is SPEC');
@@ -387,11 +414,13 @@ function errorMessage(error: unknown): string {
         if (!evidence?.tests?.length) evidenceFindings.push({ code: 'CHECK_TEST_EVIDENCE_MISSING', message: 'Check requires test evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide at least one test evidence item.' });
         if (!evidence?.build) evidenceFindings.push({ code: 'CHECK_BUILD_EVIDENCE_MISSING', message: 'Check requires build evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide build evidence.' });
         if (!evidence?.staticChecks?.length) evidenceFindings.push({ code: 'CHECK_STATIC_EVIDENCE_MISSING', message: 'Check requires static-check evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide static-check evidence.' });
+        if (reviewCapabilityFor(input.capabilities) === 'unsupported') evidenceFindings.push({ code: 'INDEPENDENT_REVIEW_UNAVAILABLE', message: 'The host explicitly reports no independent review subagent capability.', artifact: `${spec.id}/check.md`, nextStep: 'Use a host with independent subagent review support; self-review is not a substitute.' });
         const gate = await evaluateCheckGate({ delivery, specId: spec.id, artifacts });
         const findings = [...(gate.ok ? [] : gate.findings), ...evidenceFindings];
         const nextSpecState = findings.length === 0 ? 'DONE' as const : 'CODE' as const;
-        const updated = { ...delivery, specs: delivery.specs.map((candidate) => candidate.id === spec.id ? { ...candidate, state: nextSpecState } : candidate) };
+        const updated = { ...delivery, specs: delivery.specs.map((candidate) => candidate.id === spec.id ? { ...candidate, state: nextSpecState, ...(findings.length === 0 ? { reviewCheckHash: hash } : {}) } : candidate) };
         if (findings.length === 0) {
+          await events.append({ type: 'spec.reviewed', deliveryId: updated.id, occurredAt: new Date().toISOString(), metadata: { specId: spec.id, hash } });
           await events.append({ type: 'spec.transitioned', deliveryId: updated.id, occurredAt: new Date().toISOString(), metadata: { specId: spec.id, previousState: 'CODE', nextState: 'CHECK' } });
           await events.append({ type: 'spec.transitioned', deliveryId: updated.id, occurredAt: new Date().toISOString(), metadata: { specId: spec.id, previousState: 'CHECK', nextState: 'DONE' } });
         }
@@ -589,7 +618,7 @@ function errorMessage(error: unknown): string {
         throw new DomainError('EXECUTION_STRATEGY_UNSUPPORTED', `Unsupported execution strategy: ${String(input.strategy)}`);
       }
       const current = await readProjectConfig(root);
-      const updated: ProjectConfig = { ...current, execution: { strategy: input.strategy } };
+      const updated: ProjectConfig = { ...current, execution: { ...current.execution, delegation: input.strategy } };
       await writeProjectConfig(root, updated);
       return updated;
     },
@@ -611,7 +640,7 @@ function errorMessage(error: unknown): string {
       ];
       const actions: string[] = [];
       for (const relativePath of relativePaths) {
-        if (!(await pathExists(join(root, relativePath)))) actions.push(relativePath);
+        if (!(await pathExists(join(root, relativePath)))) actions.push(relativePath.replaceAll('\\', '/'));
       }
       if (input.apply) {
         for (const relativePath of actions) {
@@ -623,7 +652,7 @@ function errorMessage(error: unknown): string {
 
     async getNext(input): Promise<NextResult> {
       const delivery = await getDelivery(input.deliveryId);
-      return nextFor(delivery);
+      return nextFor(delivery, input.capabilities);
     },
   };
 }

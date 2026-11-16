@@ -5,9 +5,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command, Option } from 'commander';
 import type { ProjectExecutionStrategy } from './config/project-config.js';
-import { designImpacts, parseDeliveryId, type DeliveryMetadata } from './domain/types.js';
+import { executionMethods, executionDelegations, type ExecutionMethod, type ExecutionDelegation, designImpacts, parseDeliveryId, type DeliveryMetadata } from './domain/types.js';
 import { createAgentContextService } from './workflow/agent-context-service.js';
-import { defaultCapabilities } from './runtime/capabilities.js';
 import { planProgress } from './runtime/plan-progress.js';
 import { getSkillDefinition } from './skills/registry.js';
 import { createSddService } from './workflow/service.js';
@@ -64,8 +63,8 @@ async function displayActivePlanProgress(root: string, delivery: DeliveryMetadat
   }
 }
 
-function displayConfig(config: { version: number; execution: { strategy: string } }): string {
-  return `version: ${config.version}\nexecution.strategy: ${config.execution.strategy}`;
+function displayConfig(config: { version: number; execution: { method: string; delegation: string } }): string {
+  return `version: ${config.version}\nexecution.method: ${config.execution.method}\nexecution.delegation: ${config.execution.delegation}`;
 }
 
 function parseExecutionStrategy(input: string): ProjectExecutionStrategy {
@@ -199,6 +198,18 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
       stdout += `Approved ${artifact} for ${deliveryId}.\n`;
     });
 
+  const execution = program.command('execution');
+  execution.command('select <deliveryId>')
+    .requiredOption('--method <method>', 'superpowers|native')
+    .requiredOption('--delegation <delegation>', 'auto|inline|subagent (implementation only)')
+    .requiredOption('--by <name>')
+    .option('--reason <reason>')
+    .action(async (deliveryId, options: { method: string; delegation: string; by: string; reason?: string }) => {
+      if (!(executionMethods as readonly string[]).includes(options.method) || !(executionDelegations as readonly string[]).includes(options.delegation)) throw new Error('Use method superpowers|native and delegation auto|inline|subagent');
+      await service.selectExecution({ deliveryId: parseDeliveryId(deliveryId), method: options.method as ExecutionMethod, delegation: options.delegation as ExecutionDelegation, selectedBy: options.by, reason: options.reason });
+      stdout += `Recorded execution choice for ${deliveryId}. Independent Spec review remains mandatory.\n`;
+    });
+
   const design = program.command('design');
   design.command('assess <deliveryId>')
     .requiredOption('--reason <reason>')
@@ -324,8 +335,10 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     stdout += options.json ? writeJson(result) : `${displayConfig(result)}\n`;
   });
   config.command('set <setting> <strategy>').option('--json').action(async (setting, strategy, options: { json?: boolean }) => {
-    if (setting !== 'execution.strategy') throw new Error('Only execution.strategy can be changed');
-    const updated = await service.setExecutionStrategy({ strategy: parseExecutionStrategy(strategy) });
+    let updated;
+    if (setting === 'execution.strategy' || setting === 'execution.delegation') updated = await service.setExecutionStrategy({ strategy: parseExecutionStrategy(strategy) });
+    else if (setting === 'execution.method' && (executionMethods as readonly string[]).includes(strategy)) updated = await service.setExecutionDefaults({ method: strategy as ExecutionMethod });
+    else throw new Error('Use execution.method (superpowers|native), execution.delegation (auto|inline|subagent), or the legacy execution.strategy alias');
     stdout += options.json ? writeJson(updated) : `${displayConfig(updated)}\n`;
   });
 
@@ -350,8 +363,8 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
       }
     });
 
-  program.command('next <deliveryId>').action(async (deliveryId) => {
-    const result = await service.getNext({ deliveryId: parseDeliveryId(deliveryId) });
+  program.command('next <deliveryId>').option('--subagents').option('--no-subagents').action(async (deliveryId, options: { subagents?: boolean }) => {
+    const result = await service.getNext({ deliveryId: parseDeliveryId(deliveryId), capabilities: options.subagents === undefined ? undefined : { subagents: options.subagents } });
     stdout += `Activity: ${result.activity}\n`;
     stdout += `Provider: ${result.skillRuntime.provider}\n`;
     stdout += `Skills: ${result.skillRuntime.skills.join(', ')}\n`;
@@ -387,11 +400,14 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     .option('--integration <items...>')
     .option('--regression <items...>')
     .option('--delivery-acceptance <items...>')
+    .option('--subagents')
+    .option('--no-subagents')
     .action(async (deliveryId, kind, options) => {
       const result = await service.submitArtifact({
         deliveryId: parseDeliveryId(deliveryId),
         kind,
         specId: options.spec,
+        capabilities: options.subagents === undefined ? undefined : { subagents: options.subagents },
         evidence: {
           tests: options.tests,
           build: options.build,
@@ -413,6 +429,7 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
   agent.command('context <deliveryId>')
     .option('--json')
     .option('--subagents')
+    .option('--no-subagents')
     .option('--skills')
     .option('--slash-commands')
     .option('--worktrees')
@@ -422,8 +439,7 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     .option('--no-file-write')
     .action(async (deliveryId, options) => {
       const capabilities = {
-        ...defaultCapabilities,
-        subagents: Boolean(options.subagents),
+        ...(options.subagents === undefined ? {} : { subagents: Boolean(options.subagents) }),
         skills: Boolean(options.skills),
         slashCommands: Boolean(options.slashCommands),
         worktrees: Boolean(options.worktrees),

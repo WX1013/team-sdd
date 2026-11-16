@@ -41,8 +41,6 @@ describe('Agent Context service', () => {
       capabilities: { ...defaultCapabilities, subagents: false },
     });
 
-    expect(context.skillRuntime.blockers).toEqual([
-      expect.objectContaining({ code: 'EXECUTION_STRATEGY_UNAVAILABLE' }),
-    ]);
+    expect(context.skillRuntime.blockers).not.toContainEqual(expect.objectContaining({ code: 'EXECUTION_STRATEGY_UNAVAILABLE' }));
   });
 });

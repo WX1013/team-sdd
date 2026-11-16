@@ -1,3 +1,4 @@
+import { canCreateFileSymlinks } from './helpers/file-symlinks.js';
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -19,7 +20,7 @@ afterEach(async () => {
 });
 
 describe('sdd npm binary', () => {
-  it('runs init when invoked through an npm-style bin symlink', async () => {
+  it.skipIf(!canCreateFileSymlinks)('runs init when invoked through an npm-style bin symlink', async () => {
     const root = await createRoot();
     const binary = join(root, 'sdd');
     await symlink(resolve('dist/cli.js'), binary);

@@ -1,3 +1,4 @@
+import { canCreateFileSymlinks } from '../helpers/file-symlinks.js';
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -36,7 +37,8 @@ describe('Git Hook installation', () => {
     await expect(readFile(hookPath, 'utf8')).resolves.toBe(
       '#!/usr/bin/env sh\nset -eu\nexec npx --no-install sdd verify --hook\n',
     );
-    expect((await stat(hookPath)).mode & 0o777).toBe(0o755);
+    if (process.platform !== 'win32') expect((await stat(hookPath)).mode & 0o777).toBe(0o755);
+    else expect((await stat(hookPath)).isFile()).toBe(true);
     await expect(execFileAsync('git', ['config', '--local', '--get', 'core.hooksPath'], { cwd: root }))
       .resolves.toMatchObject({ stdout: '.githooks\n' });
     await expect(inspectGitHook(root)).resolves.toEqual({ ok: true, findings: [] });
@@ -74,7 +76,7 @@ describe('Git Hook installation', () => {
     await initGitRepository(root);
     const outsideHook = join(outside, 'pre-commit');
     await writeFile(outsideHook, 'outside sentinel\n');
-    await symlink(outside, join(root, '.githooks'));
+    await symlink(outside, join(root, '.githooks'), process.platform === 'win32' ? 'junction' : 'dir');
 
     await expect(installGitHook(root)).rejects.toMatchObject({
       name: 'DomainError',
@@ -88,7 +90,7 @@ describe('Git Hook installation', () => {
     await expect(readFile(outsideHook, 'utf8')).resolves.toBe('outside sentinel\n');
   });
 
-  it('rejects a symlinked pre-commit file without changing its outside target', async () => {
+  it.skipIf(!canCreateFileSymlinks)('rejects a symlinked pre-commit file without changing its outside target', async () => {
     const root = await createRoot();
     const outside = await createRoot();
     await initGitRepository(root);

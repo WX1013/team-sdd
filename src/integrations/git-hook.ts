@@ -175,7 +175,7 @@ export async function inspectGitHook(root: string): Promise<AuditResult> {
         '.githooks/pre-commit',
         'Keep the custom Hook or replace it manually with the Team SDD Hook contract.',
       ));
-    } else if ((metadata.mode & 0o777) !== 0o755) {
+    } else if (process.platform !== 'win32' && (metadata.mode & 0o777) !== 0o755) {
       findings.push(finding(
         'GIT_HOOK_INVALID',
         'The Team SDD pre-commit Hook is not executable with mode 0755.',

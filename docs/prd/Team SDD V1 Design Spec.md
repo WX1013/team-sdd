@@ -695,37 +695,13 @@ Gate 通过后自动进入 CODE。
 
 # 19. CODE
 
-CODE 阶段按照 Plan 执行。
+CODE 按批准 Spec 与 Plan 执行。每个 Delivery 在首次执行前由开发者明确选择一次：method 为 superpowers 或 native；delegation 为 inline、subagent 或 auto，仅决定实现是否委派。项目默认值用于推荐，不冒充人工决定。
 
-默认执行能力：
+Superpowers 方法在 inline 下调用 test-driven-development 与 executing-plans；允许实现委派时可使用 subagent-driven-development。Team SDD 衔接规则统一要求按完整 Spec 集中审查，不按微任务各派一组审查者。native 方法直接返回最小 PLAN/CODE/CHECK 指令，不依赖虚构 Skill。PLAN 由当前模型规划，CODE 按所选委派实现。
 
-```text
-superpowers:test-driven-development
+一个 Spec 实现、自查和运行验证完成后，必须启动独立子智能体，审查需求符合性、代码质量及适用的接口兼容；阻塞问题修复后复审。inline 仅表示实现由当前模型完成，关闭 Superpowers 也不取消独立审查。CODE 内完成检查报告并提交 check；成功时 Core 记录 CHECK→DONE，失败保持 CODE，不额外增加状态。
 
-+
-
-superpowers:subagent-driven-development
-或
-superpowers:executing-plans
-```
-
-执行策略默认：
-
-```yaml
-execution:
-  strategy: auto
-```
-
-判断：
-
-```text
-supports subagents
-       ?
-     /   \
-   YES   NO
-    ↓     ↓
-subagent inline
-```
+审查条款写进 Spec Constraints 并随正文批准；报告记录真实审查者、版本、范围、派发引用、结论和复审。Core 只校验记录与完整性，不认证宿主行为或伪造调用统计。
 
 ---
 
@@ -817,6 +793,8 @@ check.md
 5. Critical Review Issues = 0
 6. Important Review Issues = 0
 7. Fresh Verification Evidence 存在
+8. Independent Review 记录完整，独立审查 PASS、Blocking Issues = 0，并记录修复复审
+9. 当前 Spec 正文批准有效；Delivery 执行选择已记录
 ```
 
 PASS：
@@ -1461,29 +1439,19 @@ if supportsSubagents ...
 
 # 42. Execution Strategy
 
-V1 只支持：
-
-```text
-auto
-inline
-subagent
-```
-
-默认：
+项目默认配置示例：
 
 ```yaml
 execution:
-  strategy: auto
+  method: superpowers
+  delegation: auto
 ```
 
-自动判断：
+`execution.strategy` 作为旧版 delegation 别名保留读取与设置；写回使用 method/delegation。Delivery 记录人工选择后优先使用该选择，第一版不提供逐 Spec 覆盖。
 
-```text
-supports subagents?
-  ↓
-YES → subagent
-NO  → inline
-```
+实现派发和独立审查派发分开记录，总派发次数与最大并发分开说明。Core 不启动宿主智能体，不提供强预算承诺，未获统计时记 unknown。宿主显式不支持子智能体时不得完成独立审查；未声明能力不等于显式 false。
+
+历史 DONE 状态、批准、事件保留，无新审查标记的历史完成记录为未知；新接受的审查报告以 hash 和事件持续审计。未完成 Spec 继续推进时需符合新正文审查和执行选择要求。
 
 ---
 

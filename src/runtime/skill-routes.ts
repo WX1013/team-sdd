@@ -1,3 +1,4 @@
+import type { ExecutionMethod } from '../domain/types.js';
 import type { LogicalSkill } from './logical-skills.js';
 
 export const skillProviders = ['team-sdd', 'superpowers'] as const;
@@ -47,6 +48,44 @@ export const defaultLogicalSkillRoutes: LogicalSkillRoutes = {
   },
 };
 
+/**
+ * The `native` execution method replaces the Superpowers routes for the execution activities
+ * only. Requirement, Technical Design, and Spec Split stay on the Team SDD Logical Skills,
+ * because those artifacts are governed by Core Gates either way.
+ */
+export const nativeLogicalSkillRoutes: LogicalSkillRoutes = {
+  ...defaultLogicalSkillRoutes,
+  'implementation-plan': {
+    provider: 'team-sdd',
+    skills: [],
+  },
+  implementation: {
+    provider: 'team-sdd',
+    skills: [],
+  },
+  verification: {
+    provider: 'team-sdd',
+    skills: [],
+  },
+};
+
+/**
+ * Skills a project may select inside the PRD route of each Logical Skill. `executing-plans` is
+ * the non-delegating Superpowers executor named by the PRD for inline execution, so it is
+ * selectable for implementation even though it is not part of the default route.
+ */
+export const selectableLogicalSkillSkills: Readonly<Record<LogicalSkill, readonly string[]>> = {
+  ...logicalSkills.reduce<Record<LogicalSkill, readonly string[]>>((selectable, logicalSkill) => {
+    selectable[logicalSkill] = [...defaultLogicalSkillRoutes[logicalSkill].skills];
+    return selectable;
+  }, {} as Record<LogicalSkill, readonly string[]>),
+  implementation: [...defaultLogicalSkillRoutes.implementation.skills, 'executing-plans'],
+};
+
+export function routesForMethod(method: ExecutionMethod): LogicalSkillRoutes {
+  return method === 'native' ? nativeLogicalSkillRoutes : defaultLogicalSkillRoutes;
+}
+
 export function mergeLogicalSkillRoutes(
   overrides: LogicalSkillRouteOverrides | undefined,
 ): LogicalSkillRoutes {
@@ -57,4 +96,26 @@ export function mergeLogicalSkillRoutes(
     routes[logicalSkill] = { ...route, skills: [...route.skills] };
     return routes;
   }, {}) as LogicalSkillRoutes;
+}
+
+/**
+ * Resolves the executor set actually invoked for a Logical Skill. The delegating executor is
+ * swapped for the non-delegating one when implementation is not delegated, so resolved
+ * instructions never contradict the resolved execution choice.
+ */
+export function effectiveRouteSkills(
+  logicalSkill: LogicalSkill,
+  route: LogicalSkillRoute,
+  execution: 'inline' | 'subagent',
+): readonly string[] {
+  if (logicalSkill !== 'implementation' || route.provider !== 'superpowers') return [...route.skills];
+  if (execution === 'inline') {
+    const remaining = route.skills.filter((skill) => skill !== 'subagent-driven-development');
+    return route.skills.includes('subagent-driven-development') && !remaining.includes('executing-plans')
+      ? [...remaining, 'executing-plans']
+      : remaining;
+  }
+  return route.skills.includes('subagent-driven-development')
+    ? route.skills.filter((skill) => skill !== 'executing-plans')
+    : [...route.skills];
 }

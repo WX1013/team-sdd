@@ -1,3 +1,4 @@
+import { canCreateFileSymlinks } from '../helpers/file-symlinks.js';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,7 +26,7 @@ describe('project configuration and repository enumeration', () => {
 
     await expect(readProjectConfig(root)).resolves.toEqual({
       version: 1,
-      execution: { strategy: 'auto' },
+      execution: { method: 'superpowers', delegation: 'auto' },
       checks: {
         test: ['npm', 'test'],
         typecheck: ['npm', 'run', 'typecheck'],
@@ -127,7 +128,7 @@ describe('project configuration and repository enumeration', () => {
   it('rejects a symlinked configuration directory before init writes outside the repository', async () => {
     const root = await createRoot();
     const outside = await createRoot();
-    await symlink(outside, join(root, '.sdd'));
+    await symlink(outside, join(root, '.sdd'), process.platform === 'win32' ? 'junction' : 'dir');
 
     await expect(createSddService({ root }).init()).rejects.toMatchObject({ code: 'PROJECT_CONFIG_PATH_UNSAFE' });
     await expect(readFile(join(outside, 'config.yaml'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
@@ -138,7 +139,7 @@ describe('project configuration and repository enumeration', () => {
     const outside = await createRoot();
     await mkdir(join(outside, '.sdd'), { recursive: true });
     await writeProjectConfig(outside, defaultProjectConfig);
-    await symlink(join(outside, '.sdd'), join(root, '.sdd'));
+    await symlink(join(outside, '.sdd'), join(root, '.sdd'), process.platform === 'win32' ? 'junction' : 'dir');
     const before = await readFile(join(outside, '.sdd/config.yaml'), 'utf8');
 
     await expect(createSddService({ root }).setExecutionStrategy({ strategy: 'subagent' }))
@@ -154,7 +155,7 @@ describe('project configuration and repository enumeration', () => {
     await expect(readFile(join(root, '.sdd'), 'utf8')).resolves.toBe('sentinel\n');
   });
 
-  it('rejects a symlinked config file during reads and writes without changing its target', async () => {
+  it.skipIf(!canCreateFileSymlinks)('rejects a symlinked config file during reads and writes without changing its target', async () => {
     const root = await createRoot();
     const outside = await createRoot();
     const outsideConfig = join(outside, 'config.yaml');

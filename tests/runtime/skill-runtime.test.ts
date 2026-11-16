@@ -16,7 +16,7 @@ describe('Logical Skill runtime resolver', () => {
       provider: 'superpowers',
       skills: ['writing-plans'],
       adapter: 'native-skill',
-      execution: 'subagent',
+      execution: 'inline',
     });
   });
 

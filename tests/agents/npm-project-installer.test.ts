@@ -1,3 +1,4 @@
+import { canCreateFileSymlinks } from '../helpers/file-symlinks.js';
 import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -47,7 +48,7 @@ describe('project npm installation', () => {
     ]);
   });
 
-  it('refuses unsafe package manifest paths without invoking npm', async () => {
+  it.skipIf(!canCreateFileSymlinks)('refuses unsafe package manifest paths without invoking npm', async () => {
     const root = await createRoot();
     const calls: unknown[] = [];
     await writeFile(join(root, 'target.json'), '{}');

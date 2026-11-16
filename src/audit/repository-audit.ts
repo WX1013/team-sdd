@@ -24,8 +24,8 @@ const deliveryStates = new Set<DeliveryState>(['REQUIREMENT', 'DESIGN', 'SPEC', 
 const specStates = new Set<SpecState>(['READY', 'PLAN', 'CODE', 'CHECK', 'DONE']);
 const knownEventTypes = new Set([
   'delivery.created', 'delivery.transitioned', 'delivery.completed',
-  'design.decided', 'requirement.approved', 'design.approved', 'spec.approved',
-  'spec.created', 'spec.transitioned', 'artifact.submitted', 'check.failed',
+  'execution.selected', 'design.decided', 'requirement.approved', 'design.approved', 'spec.approved',
+  'spec.created', 'spec.reviewed', 'spec.transitioned', 'artifact.submitted', 'check.failed',
 ]);
 const execFileAsync = promisify(execFile);
 
@@ -55,6 +55,7 @@ function eventArtifact(delivery: DeliveryMetadata): string {
 
 function eventFieldError(event: WorkflowEvent): string | undefined {
   const metadata = event.metadata;
+  if (event.type === 'execution.selected' && (metadata?.actorType !== 'human' || typeof metadata.selectedBy !== 'string' || !metadata.selectedBy.trim() || !['native', 'superpowers'].includes(String(metadata.method)) || !['inline', 'auto', 'subagent'].includes(String(metadata.delegation)))) return 'execution.selected requires a human selector and valid method/delegation.';
   const hasHash = typeof metadata?.hash === 'string' && /^sha256:[a-f0-9]{64}$/.test(metadata.hash);
   if (event.type === 'design.decided' && (metadata?.actorType !== 'human' || typeof metadata.approvedBy !== 'string' || !metadata.approvedBy.trim() || typeof metadata.required !== 'boolean' || typeof metadata.reason !== 'string' || !metadata.reason.trim())) {
     return 'design.decided requires human actor, approver, required, and reason metadata.';
@@ -68,6 +69,7 @@ function eventFieldError(event: WorkflowEvent): string | undefined {
   if (['requirement.approved', 'design.approved', 'spec.approved'].includes(event.type) && (typeof metadata?.approvedBy !== 'string' || !metadata.approvedBy.trim() || !hasHash)) {
     return `${event.type} requires an approver and SHA-256 hash.`;
   }
+  if (event.type === 'spec.reviewed' && (!hasHash || typeof metadata?.specId !== 'string' || !/^SP-[A-Za-z0-9][A-Za-z0-9_-]*$/.test(metadata.specId))) return 'spec.reviewed requires a Spec ID and accepted report hash.';
   if (event.type === 'check.failed' && (typeof metadata?.specId !== 'string' || !/^SP-[A-Za-z0-9][A-Za-z0-9_-]*$/.test(metadata.specId))) {
     return 'check.failed requires a valid Spec Pack ID.';
   }
@@ -80,6 +82,8 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
   let deliveryState: DeliveryState | undefined;
   let deliveryCreated = false;
   let humanDesignDecision = false;
+  let executionSelections = 0;
+  const acceptedReviews = new Map<string, string>();
   const specHistory = new Map<SpecId, SpecState>();
 
   const deliveryHistoryFinding = (message: string) => findings.push(finding(
@@ -164,6 +168,20 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
       continue;
     }
 
+    if (event.type === 'spec.reviewed') {
+      acceptedReviews.set(String(event.metadata?.specId), String(event.metadata?.hash));
+      continue;
+    }
+
+    if (event.type === 'execution.selected') {
+      executionSelections++;
+      const selected = delivery.execution;
+      if (!selected || event.metadata?.method !== selected.method || event.metadata?.delegation !== selected.delegation || event.metadata?.selectedBy !== selected.selectedBy || event.metadata?.selectedAt !== selected.selectedAt) {
+        findings.push(finding('EXECUTION_SELECTION_EVENT_INVALID', 'Recorded execution choice differs from its human selection event.', artifact, 'Reconcile using the Core execution-selection history.'));
+      }
+      continue;
+    }
+
     if (event.type === 'design.decided') {
       const metadata = event.metadata;
       if (typeof metadata?.approvedBy !== 'string' || !metadata.approvedBy.trim() || metadata.actorType !== 'human') {
@@ -234,6 +252,8 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
     }
   }
 
+  if ((delivery.execution && executionSelections !== 1) || executionSelections > 1) findings.push(finding('EXECUTION_SELECTION_EVENT_INVALID', 'A selected execution choice requires exactly one matching human event.', artifact, 'Use the Core selection command; do not edit execution metadata.'));
+
   if (!deliveryCreated) {
     deliveryHistoryFinding('Delivery history is missing its delivery.created REQUIREMENT anchor.');
   } else if (deliveryState !== delivery.state) {
@@ -250,6 +270,7 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
   }
 
   for (const spec of delivery.specs) {
+    if (spec.reviewCheckHash !== acceptedReviews.get(spec.id)) findings.push(finding('SPEC_REVIEW_RECORD_STALE', `${spec.id} accepted review marker differs from its event history.`, artifact, 'Restore the accepted review metadata and history.'));
     const latestState = specHistory.get(spec.id);
     if (!latestState) {
       specHistoryFinding(`Spec Pack ${spec.id} is declared in metadata but is missing its spec.created READY anchor.`);
@@ -334,7 +355,12 @@ async function runCiChecks(root: string, config: ProjectConfig): Promise<AuditFi
   for (const commandParts of [config.checks.test, config.checks.typecheck, config.checks.build]) {
     const [command, ...args] = commandParts;
     try {
-      await execFileAsync(command, args, { cwd: root, shell: false });
+      if (process.platform === 'win32') {
+        // Commands come only from the fixed validated checks tuple, never arbitrary shell input.
+        await execFileAsync('cmd.exe', ['/d', '/s', '/c', commandParts.join(' ')], { cwd: root, shell: false });
+      } else {
+        await execFileAsync(command, args, { cwd: root, shell: false });
+      }
     } catch (error) {
       const rendered = [command, ...args].join(' ');
       findings.push(finding(
@@ -426,6 +452,18 @@ export async function auditDelivery(input: {
   for (const artifact of ['requirement', 'design', 'spec'] as const) {
     const approvalFinding = await auditApproval(input.delivery, artifact, artifacts);
     if (approvalFinding) findings.push(approvalFinding);
+  }
+
+  // Old DONE Specs have no reviewCheckHash and remain explicitly historical/unknown.
+  // New accepted reports are pinned so later edits/deletion cannot silently erase the review.
+  for (const spec of input.delivery.specs) {
+    if (!spec.reviewCheckHash) continue;
+    try {
+      const hash = await artifacts.hash({ deliveryId: input.delivery.id, specId: spec.id, kind: 'check' });
+      if (hash !== spec.reviewCheckHash) findings.push(finding('SPEC_REVIEW_RECORD_STALE', `${spec.id} review report changed after acceptance.`, `${spec.id}/check.md`, 'Restore the accepted report or obtain a fresh review through the workflow.'));
+    } catch {
+      findings.push(finding('SPEC_REVIEW_RECORD_STALE', `${spec.id} accepted review report is missing.`, `${spec.id}/check.md`, 'Restore the accepted review report.'));
+    }
   }
 
   if (input.mode === 'ci') {

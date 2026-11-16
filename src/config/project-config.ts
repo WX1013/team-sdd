@@ -3,12 +3,13 @@ import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
 import { z } from 'zod';
 import { DomainError } from '../domain/errors.js';
-import { defaultLogicalSkillRoutes, skillProviders, type LogicalSkillRouteOverrides } from '../runtime/skill-routes.js';
+import { executionDelegations, executionMethods, type ExecutionDelegation, type ExecutionMethod } from '../domain/types.js';
+import { defaultLogicalSkillRoutes, selectableLogicalSkillSkills, skillProviders, type LogicalSkillRouteOverrides } from '../runtime/skill-routes.js';
 
-export type ProjectExecutionStrategy = 'auto' | 'inline' | 'subagent';
+export type ProjectExecutionStrategy = ExecutionDelegation;
 export type ProjectConfig = {
   version: 1;
-  execution: { strategy: ProjectExecutionStrategy };
+  execution: { method: ExecutionMethod; delegation: ExecutionDelegation };
   logicalSkills?: LogicalSkillRouteOverrides;
   checks: {
     test: readonly ['npm', 'test'];
@@ -47,15 +48,32 @@ const logicalSkillsSchema = z.object({
     if (route.provider !== expected.provider) {
       context.addIssue({ code: 'custom', path: [logicalSkill, 'provider'], message: `Logical Skill ${logicalSkill} must use Provider ${expected.provider}` });
     }
-    if (route.skills.some((skill) => !expected.skills.includes(skill))) {
+    if (route.skills.some((skill) => !selectableLogicalSkillSkills[logicalSkill as keyof typeof selectableLogicalSkillSkills].includes(skill))) {
       context.addIssue({ code: 'custom', path: [logicalSkill, 'skills'], message: `Logical Skill ${logicalSkill} contains a Skill outside its PRD route` });
     }
   }
 });
 
+/**
+ * `execution.strategy` is the pre-existing name for the delegation axis. It stays readable as a
+ * legacy alias so existing project configuration keeps working; the canonical shape written back
+ * is `method` plus `delegation`.
+ */
+const executionSchema = z.preprocess((raw) => {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const input = raw as Record<string, unknown>;
+  if (!('strategy' in input)) return raw;
+  if ('delegation' in input) return raw;
+  const { strategy, ...rest } = input;
+  return { ...rest, delegation: strategy };
+}, z.object({
+  method: z.enum(executionMethods).default('superpowers'),
+  delegation: z.enum(executionDelegations).default('auto'),
+}).strict());
+
 const rawProjectConfigSchema = z.object({
   version: z.literal(1),
-  execution: z.object({ strategy: z.enum(['auto', 'inline', 'subagent']) }).strict(),
+  execution: executionSchema,
   logicalSkills: logicalSkillsSchema.optional(),
   checks: z.object({
     test: z.tuple([z.literal('npm'), z.literal('test')]),
@@ -75,7 +93,7 @@ const projectConfigSchema = z.preprocess((raw) => {
 
 export const defaultProjectConfig: ProjectConfig = {
   version: 1,
-  execution: { strategy: 'auto' },
+  execution: { method: 'superpowers', delegation: 'auto' },
   checks: {
     test: ['npm', 'test'],
     typecheck: ['npm', 'run', 'typecheck'],

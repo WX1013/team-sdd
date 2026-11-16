@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DomainError } from '../domain/errors.js';
+import { independentReviewClause } from '../runtime/review-policy.js';
 import type { ApprovalArtifact, DeliveryId, DeliveryMetadata, SpecId } from '../domain/types.js';
 
 export type ArtifactKind = ApprovalArtifact | 'plan' | 'check';
@@ -93,6 +94,6 @@ export class ArtifactStore {
     const path = specArtifactPath(this.root, deliveryId, specId, 'spec.md');
     await mkdir(join(path, '..'), { recursive: true });
     const criteria = acceptanceCriteria.length === 0 ? '- AC-001' : acceptanceCriteria.map((criterion) => `- ${criterion}`).join('\n');
-    await writeFile(path, `# Spec\n\n## Goal\n\n\n## Requirement Sources\n\n\n## Scope\n\n\n## Out of Scope\n\n\n## Acceptance Criteria\n\n${criteria}\n\n## Dependencies\n\nNone\n\n## Constraints\n\n\n## Expected Impact\n\n`, 'utf8');
+    await writeFile(path, `# Spec\n\n## Goal\n\n\n## Requirement Sources\n\n\n## Scope\n\n\n## Out of Scope\n\n\n## Acceptance Criteria\n\n${criteria}\n\n## Dependencies\n\nNone\n\n## Constraints\n\n${independentReviewClause}\n\n## Expected Impact\n\n`, 'utf8');
   }
 }

@@ -17,7 +17,7 @@ async function writePackage(root: string, scripts: Record<string, string>): Prom
 }
 
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })));
 });
 
 describe('CI trust checks', () => {
@@ -33,7 +33,7 @@ describe('CI trust checks', () => {
 
     await expect(service.verifyRepository({ mode: 'ci' })).resolves.toEqual({ ok: true, findings: [] });
     await expect(readFile(join(root, 'checks.log'), 'utf8')).resolves.toBe('test\ntypecheck\nbuild\n');
-  });
+  }, 20000);
 
   it('converts a failing fixed CI command into a structured finding with command output', async () => {
     const root = await createRoot();

@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { packageVersion } from '../package-info.js';
 import {
+  selectExecutionInputSchema,
   approveInputSchema,
   assessDesignInputSchema,
   contextInputSchema,
@@ -22,6 +23,11 @@ export function createMcpServer(): McpServer {
   const server = new McpServer({ name: 'team-sdd', version: packageVersion });
   const tools = createToolHandlers();
 
+  server.registerTool('sdd_select_execution', {
+    title: 'Select Delivery execution',
+    description: 'Record a developer-authorized execution method and implementation delegation once per Delivery; independent Spec review remains mandatory.',
+    inputSchema: selectExecutionInputSchema,
+  }, async (input) => jsonResult(await tools.sdd_select_execution(input)));
   server.registerTool('sdd_new', {
     title: 'Create Team SDD delivery',
     description: 'Create a new Team SDD Delivery in the explicit repository root.',
