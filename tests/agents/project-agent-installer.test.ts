@@ -108,4 +108,26 @@ describe('project Agent installer', () => {
       expect.objectContaining({ source: { source: 'local', path: './.agents/plugins/team-sdd' } }),
     ]));
   });
+
+  it('installs Codex integration Skills with their linked references', async () => {
+    const root = await createRoot();
+    const installer = createProjectAgentInstaller();
+    await installer.sync({ root, agents: ['codex'] });
+    const skills = join(root, '.agents/plugins/team-sdd/skills');
+    const next = await readFile(join(skills, 'sdd-next/SKILL.md'), 'utf8');
+    const integrationSkills = [
+      ['zbp-aio-integration', ['boot-contract.md', 'iframe-contract.md', 'verification.md']],
+      ['zbp-message-integration', ['send-contract.md', 'verification.md']],
+    ] as const;
+
+    for (const [name, references] of integrationSkills) {
+      expect(next).toContain(`(../${name}/SKILL.md)`);
+      const skill = await readFile(join(skills, name, 'SKILL.md'), 'utf8');
+      for (const reference of references) {
+        expect(skill).toContain(`(references/${reference})`);
+        const source = await readFile(join('plugins/team-sdd/skills', name, 'references', reference), 'utf8');
+        await expect(readFile(join(skills, name, 'references', reference), 'utf8')).resolves.toBe(source);
+      }
+    }
+  });
 });

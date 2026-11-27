@@ -14,6 +14,8 @@
     "dist",
     "templates",
     "plugins/team-sdd/skills/technical-design",
+    "plugins/team-sdd/skills/zbp-aio-integration",
+    "plugins/team-sdd/skills/zbp-message-integration",
     "README.md"
   ],
   "publishConfig": {

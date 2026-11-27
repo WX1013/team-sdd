@@ -50,6 +50,8 @@ npx sdd agents sync --agents claude
 
 将第二行替换为 `codebuddy`；Codex 则使用 `npx sdd agents sync --agents codex --register-codex`。完成后重新打开对应 Agent。
 
+如果项目曾手动安装 `zbp-aio-integration` 或 `zbp-message-integration`，同步前先备份自定义内容，并与新版包内的 Skill 及引用文件比对。选择采用官方版本后，将同路径文件对齐到包内版本，再执行同步。安装器会登记内容一致的文件，遇到内容不同的未管理文件会停止同步，并提示 `Refusing to overwrite user-modified Agent file`。
+
 ## 2. 完成第一个 Delivery
 
 下面以 `DLV-001` 演示。三种入口共享同一个 Core；无论使用哪个 Agent，状态、审批和事件记录都一致。Agent 负责产物与提交，人只在需要审批时授权。

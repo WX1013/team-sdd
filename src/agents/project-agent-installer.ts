@@ -145,6 +145,19 @@ function outputFiles(templateRoot: string, agents: AgentSelection): ManagedFile[
         destination: '.agents/plugins/team-sdd/skills/technical-design/references/technical-design.md',
       },
     );
+    const integrationSkills = [
+      { name: 'zbp-aio-integration', references: ['boot-contract.md', 'iframe-contract.md', 'verification.md'] },
+      { name: 'zbp-message-integration', references: ['send-contract.md', 'verification.md'] },
+    ];
+    for (const { name, references } of integrationSkills) {
+      for (const path of ['SKILL.md', ...references.map((reference) => `references/${reference}`)]) {
+        files.push({
+          agent: 'codex',
+          source: `../plugins/team-sdd/skills/${name}/${path}`,
+          destination: `.agents/plugins/team-sdd/skills/${name}/${path}`,
+        });
+      }
+    }
     for (const action of actions) files.push({ agent: 'codex', source: `codex/plugins/team-sdd/skills/sdd-${action}/SKILL.md`, destination: `.agents/plugins/team-sdd/skills/sdd-${action}/SKILL.md` });
   }
   return files.map((file) => ({ ...file, source: join(templateRoot, file.source) }));

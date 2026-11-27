@@ -25,7 +25,14 @@ describe('Nexus publish package', () => {
       bin: { sdd: 'dist/cli.js' },
       publishConfig: { registry: 'https://nexus.zyzbp.cn/repository/npm-hosted/' },
     });
-    expect(manifest.files).toEqual(['dist', 'templates', 'plugins/team-sdd/skills/technical-design', 'README.md']);
+    expect(manifest.files).toEqual([
+      'dist',
+      'templates',
+      'plugins/team-sdd/skills/technical-design',
+      'plugins/team-sdd/skills/zbp-aio-integration',
+      'plugins/team-sdd/skills/zbp-message-integration',
+      'README.md',
+    ]);
   });
 
   it('provides a Node executable and excludes source and credentials from the tarball', async () => {
@@ -37,6 +44,13 @@ describe('Nexus publish package', () => {
       'dist/cli.js',
       'dist/mcp-server.js',
       'plugins/team-sdd/skills/technical-design/SKILL.md',
+      'plugins/team-sdd/skills/zbp-aio-integration/SKILL.md',
+      'plugins/team-sdd/skills/zbp-aio-integration/references/boot-contract.md',
+      'plugins/team-sdd/skills/zbp-aio-integration/references/iframe-contract.md',
+      'plugins/team-sdd/skills/zbp-aio-integration/references/verification.md',
+      'plugins/team-sdd/skills/zbp-message-integration/SKILL.md',
+      'plugins/team-sdd/skills/zbp-message-integration/references/send-contract.md',
+      'plugins/team-sdd/skills/zbp-message-integration/references/verification.md',
       'templates/design/technical-design.md',
       'README.md',
       'package.json',
