@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { access, appendFile, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { requirementPath } from '../../src/artifacts/artifact-store.js';
 import { LocalDeliveryRepository } from '../../src/storage/local-repositories.js';
 import { createSddService } from '../../src/workflow/service.js';
@@ -23,6 +23,7 @@ async function initGitRepository(root: string): Promise<void> {
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -83,6 +84,29 @@ exit 2
 
     await expect(createSddService({ root }).init()).resolves.toEqual({ ok: true });
 
+    await expect(readFile(join(root, '.sdd/config.yaml'), 'utf8')).resolves.toContain('strategy: auto');
+    await expect(access(join(root, '.githooks/pre-commit'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('initializes outside Git even when the parent locale is Chinese', async () => {
+    const root = await createRoot();
+    const tools = join(root, 'tools');
+    await mkdir(tools);
+    // Simulate localized Git without depending on the installed locales or Git translations.
+    await writeFile(join(tools, 'git'), `#!/bin/sh
+if [ "$1" != "rev-parse" ] || [ "$2" != "--show-toplevel" ]; then exit 1; fi
+if [ "$LC_ALL" = "C" ]; then
+  printf '%s\\n' 'fatal: not a git repository (or any of the parent directories): .git' >&2
+else
+  printf '%s\\n' '致命错误：不是 git 仓库（或者任何父目录）：.git' >&2
+fi
+exit 128
+`, { mode: 0o755 });
+    vi.stubEnv('PATH', `${tools}${delimiter}${process.env.PATH ?? ''}`);
+    vi.stubEnv('LC_ALL', 'zh_CN.UTF-8');
+
+    await expect(createSddService({ root }).init()).resolves.toEqual({ ok: true });
+    expect(process.env.LC_ALL).toBe('zh_CN.UTF-8');
     await expect(readFile(join(root, '.sdd/config.yaml'), 'utf8')).resolves.toContain('strategy: auto');
     await expect(access(join(root, '.githooks/pre-commit'))).rejects.toMatchObject({ code: 'ENOENT' });
   });

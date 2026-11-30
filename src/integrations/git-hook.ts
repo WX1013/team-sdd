@@ -25,7 +25,11 @@ function errorCode(error: unknown): string | number | undefined {
 
 async function assertGitProjectRoot(root: string): Promise<void> {
   try {
-    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: root });
+    // Normalize this probe's stderr before classifying Git's locale-dependent error.
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: root,
+      env: { ...process.env, LC_ALL: 'C' },
+    });
     const [projectRoot, gitRoot] = await Promise.all([realpath(root), realpath(stdout.trim())]);
     if (projectRoot !== gitRoot) {
       throw new DomainError('GIT_PROJECT_ROOT_REQUIRED', `Team SDD project root ${projectRoot} must equal Git root ${gitRoot}`);
