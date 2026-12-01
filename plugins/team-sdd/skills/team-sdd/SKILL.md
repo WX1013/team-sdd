@@ -16,7 +16,7 @@ Core 是状态、审批和门禁的唯一权威；Skill 负责解释下一步、
    - [需求分析](../requirement/SKILL.md)
    - [技术设计](../technical-design/SKILL.md)
    - [Spec 拆分](../spec-split/SKILL.md)
-5. 只在已有明确人工授权时提交审批（CLI `npx sdd approve <Delivery ID> <requirement|design|spec> --by "<确认人>"`，或 MCP `sdd_approve`）。需要决定是否跳过设计时，先取得人的决定，再用 `npx sdd design decide` 或对应 MCP 工具记录。产物完成后按 Context 提交（CLI `npx sdd submit` 或 MCP `sdd_submit_artifact`）。拒绝或门禁失败并不代表状态已推进；修复或等待授权后再提交。
+5. 对 Requirement、Design 和整组 Spec，**先澄清并定稿 → 审批当前版本 → 提交推进**。先把写好的文件交给负责人查看（这是“请审批”，不是运行 `submit`）。仅在明确授权后记录审批：CLI `npx sdd approve <Delivery ID> <requirement|design|spec> --by "<确认人>"`，或 MCP `sdd_approve`。用 `npx sdd inspect <Delivery ID> --json` 的 `approvalsCurrent` 核对已有审批是否仍绑定当前内容；已有有效审批就复用，审批后改了文件就重新请批。`FEATURE_CHANGE` 还需人工决定是否进入技术设计，由 CLI `npx sdd design decide` 或对应 MCP 工具记录；缺少决定时不提交 Requirement。前置条件齐备后才按 Context 运行 `npx sdd submit` 或 MCP `sdd_submit_artifact`。批准不等于已提交，门禁拒绝也不等于状态已推进。
 6. 进入执行前，向开发者说明 `native`（无需 Superpowers）与 `superpowers` 的选择及实际委派能力；取得确认后按 Context 保存选择。后续遵守 Core 返回的 Plan、Code、Check 指引。无法完成独立审查时，写明阻塞，用支持该能力的宿主继续同一 Delivery；不能以自审替代，也不能编造证据。
 7. 提交后重新读取 Context。不要直接修改 `.sdd`、`delivery.yaml`、审批或事件日志，也不要在 Core 未成功时称已完成。
 
@@ -29,4 +29,6 @@ Core 是状态、审批和门禁的唯一权威；Skill 负责解释下一步、
 
 ## 向用户汇报
 
-先给易读的摘要：**当前阶段 → 本次做了什么 → 哪些产物可以打开 → 下一步**。链接到实际文件，并区分已写入、已提交和已通过；测试没跑就写没跑。若阻塞，保留必要的错误码，用中文说明原因、由谁处理及下一步。不直接贴原始 JSON 或工具响应。
+先给易读的摘要：**当前阶段 → 本次做了什么 → 哪些产物可以打开 → 下一步**。使用 Context 给出的规范路径并确认文件确实存在。优先使用宿主支持的工作区文件链接，例如 `[需求草案](sdd/deliveries/DLV-001/requirement.md)`；示例 ID 要换成实际 ID，链接目标内不要加首尾空格。宿主不支持点击时，给出可复制的项目相对路径；文件未生成时，说明预期路径，不把它写成已存在的链接。
+
+区分**草案、已写入待审批、当前版本已审批、已提交并推进**。例如：需求已审批但还缺设计决定，就写“需求已批准，仍处于需求阶段；请开发负责人确认是否需要技术设计并提供理由”，不要让用户重复审批。测试没跑就写没跑。若阻塞，保留必要的错误码，用中文说明原因、由谁处理及下一步；不直接贴原始 JSON 或工具响应。

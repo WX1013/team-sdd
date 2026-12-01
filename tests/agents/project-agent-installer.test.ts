@@ -44,6 +44,20 @@ describe('project Agent installer', () => {
     });
   });
 
+  it('ships the approval-before-submission and artifact-link guidance without installing a host adapter', async () => {
+    const root = await createRoot();
+    await createProjectAgentInstaller().sync({ root, agents: [] });
+    const shared = join(root, '.agents/skills');
+    const guide = await readFile(join(shared, 'team-sdd/SKILL.md'), 'utf8');
+    expect(guide).toContain('先澄清并定稿 → 审批当前版本 → 提交推进');
+    expect(guide).toContain('`approvalsCurrent`');
+    expect(guide).toContain('[需求草案](sdd/deliveries/DLV-001/requirement.md)');
+    for (const name of ['requirement', 'technical-design']) {
+      const skill = await readFile(join(shared, name, 'SKILL.md'), 'utf8');
+      expect(skill).toContain('先审批，再提交推进');
+    }
+  });
+
   it('preserves an unmanaged shared Skill even if the file is empty', async () => {
     const root = await createRoot();
     const directory = join(root, '.agents/skills/team-sdd');

@@ -19,7 +19,7 @@ description: 将 Team SDD Delivery 的 PRD 转为可追溯需求基线。当 sdd
 6. 仅当来源项没有可识别编号时，分配递增的 Team SDD 编号；需求使用 `REQ-<数字>`，业务规则使用 `BR-<数字>`，并同样记录为 `- 编号：<值>`。
 7. 对阻塞范围、规则、验收边界、权限、数据、兼容性或交付优先级的事实提出简洁问题。`问题` 中每项只标注 `状态：已解决` 或 `状态：未解决`，并在答复中记录确认结论。
 8. 存在 `状态：未解决` 时，不得臆造答案或冻结需求基线。所有阻塞事实确认后，基线应成为精确的实现契约。
-9. 仅在产物完成后使用 `npx sdd submit <Delivery ID> requirement`（或 MCP `sdd_submit_artifact`）。若返回 Gate findings，先解决所列问题并更新产物，再次提交。不得编辑 Delivery 元数据或在没有明确授权时批准产物。产物中不得出现 `TBD` 或 `TODO`。
+9. 阻塞问题清零并定稿后，先给需求负责人发当前 `requirement.md` 的可打开链接，请对方审批当前版本。**先审批，再提交推进**：仅在明确授权后记录审批；`FEATURE_CHANGE` 还需记录人工设计决定。已有当前版本的有效审批时不要重复请求。前置条件齐备后才运行 `npx sdd submit <Delivery ID> requirement`（或 MCP `sdd_submit_artifact`）。若门禁要求改稿，改稿后先重新取得有效审批。不得编辑 Delivery 元数据。产物中不得出现 `TBD` 或 `TODO`。
 
 ## 需求把关
 
