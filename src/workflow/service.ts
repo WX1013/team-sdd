@@ -1,7 +1,7 @@
 import { buildAgentContext } from '../runtime/agent-context.js';
-import { access, lstat, mkdir, readFile } from 'node:fs/promises';
+import { access, lstat, mkdir, readFile, rmdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ArtifactStore, type ArtifactKind } from '../artifacts/artifact-store.js';
+import { ArtifactStore, deliveryDirectory, sha256, type ArtifactKind } from '../artifacts/artifact-store.js';
 import { auditDelivery, auditRepository } from '../audit/repository-audit.js';
 import type { AuditFinding, AuditResult } from '../audit/types.js';
 import { defaultProjectConfig, readProjectConfig, writeProjectConfig, type ProjectConfig, type ProjectExecutionStrategy } from '../config/project-config.js';
@@ -287,19 +287,35 @@ function errorMessage(error: unknown): string {
     },
 
     async selectExecution(input): Promise<CommandResult> {
-      const delivery = await getDelivery(input.deliveryId);
       if (!executionMethods.includes(input.method) || !executionDelegations.includes(input.delegation) || !input.selectedBy.trim()) {
         throw new DomainError('EXECUTION_CHOICE_INVALID', 'A method, delegation and human selector are required.');
       }
-      if (delivery.execution) {
-        if (delivery.execution.method === input.method && delivery.execution.delegation === input.delegation) return { ok: true };
-        throw new DomainError('EXECUTION_ALREADY_SELECTED', 'This Delivery already has its execution choice.');
+      const id = parseDeliveryId(input.deliveryId);
+      const lock = join(deliveryDirectory(root, id), '.execution-selection.lock');
+      try {
+        // mkdir is exclusive across CLI/MCP processes sharing this project.
+        await mkdir(lock);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw new DomainError('EXECUTION_SELECTION_IN_PROGRESS', 'Execution selection is already in progress. Retry after it finishes. If it was interrupted, inspect the choice and event log before removing the stale .execution-selection.lock directory.');
+        }
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') await getDelivery(id);
+        throw error;
       }
-      if (delivery.state === 'DONE' || delivery.state === 'CHECK') throw new DomainError('EXECUTION_SELECTION_NOT_ALLOWED', 'Select before completing implementation.');
-      const execution = { method: input.method, delegation: input.delegation, selectedBy: input.selectedBy.trim(), selectedAt: new Date().toISOString(), ...(input.reason ? { reason: input.reason } : {}) };
-      await deliveries.save({ ...delivery, execution });
-      await events.append({ type: 'execution.selected', deliveryId: delivery.id, occurredAt: execution.selectedAt, metadata: { ...execution, actorType: 'human' } });
-      return { ok: true };
+      try {
+        const delivery = await getDelivery(id);
+        if (delivery.execution) {
+          if (delivery.execution.method === input.method && delivery.execution.delegation === input.delegation) return { ok: true };
+          throw new DomainError('EXECUTION_ALREADY_SELECTED', 'This Delivery already has its execution choice.');
+        }
+        if (delivery.state === 'DONE' || delivery.state === 'CHECK') throw new DomainError('EXECUTION_SELECTION_NOT_ALLOWED', 'Select before completing implementation.');
+        const execution = { method: input.method, delegation: input.delegation, selectedBy: input.selectedBy.trim(), selectedAt: new Date().toISOString(), ...(input.reason ? { reason: input.reason } : {}) };
+        await deliveries.save({ ...delivery, execution });
+        await events.append({ type: 'execution.selected', deliveryId: delivery.id, occurredAt: execution.selectedAt, metadata: { ...execution, actorType: 'human' } });
+        return { ok: true };
+      } finally {
+        await rmdir(lock);
+      }
     },
 
     async setExecutionDefaults(input): Promise<ProjectConfig> {
@@ -357,6 +373,9 @@ function errorMessage(error: unknown): string {
       const delivery = await getDelivery(input.deliveryId);
       if (input.kind === 'requirement' || input.kind === 'design') {
         if (input.specId) throw new DomainError('UNEXPECTED_SPEC_ID', `${input.kind} is a Delivery artifact and cannot have a Spec Pack ID`);
+        if ((input.kind === 'requirement' && delivery.state !== 'REQUIREMENT') || (input.kind === 'design' && delivery.state !== 'DESIGN')) {
+          throw new DomainError('ARTIFACT_SUBMISSION_NOT_ALLOWED', `Cannot submit ${input.kind} while Delivery state is ${delivery.state}.`);
+        }
         const gate = input.kind === 'requirement'
           ? await evaluateRequirementGate({ delivery, artifacts })
           : await evaluateDesignGate({ delivery, artifacts });
@@ -407,7 +426,8 @@ function errorMessage(error: unknown): string {
         const spec = delivery.specs.find((candidate) => candidate.id === input.specId);
         if (!spec) throw new DomainError('SPEC_NOT_FOUND', `Spec Pack not found: ${input.specId}`);
         if (spec.state !== 'CODE') throw new DomainError('CHECK_SUBMISSION_NOT_ALLOWED', 'Check can only be submitted for a CODE Spec Pack');
-        const hash = await artifacts.hash({ deliveryId: delivery.id, specId: spec.id, kind: 'check' });
+        const checkSnapshot = await artifacts.read({ deliveryId: delivery.id, specId: spec.id, kind: 'check' });
+        const hash = sha256(checkSnapshot);
         await events.append({ type: 'artifact.submitted', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { kind: input.kind, specId: spec.id, hash } });
         const evidence = input.evidence;
         const evidenceFindings: GateFinding[] = [];
@@ -415,7 +435,7 @@ function errorMessage(error: unknown): string {
         if (!evidence?.build) evidenceFindings.push({ code: 'CHECK_BUILD_EVIDENCE_MISSING', message: 'Check requires build evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide build evidence.' });
         if (!evidence?.staticChecks?.length) evidenceFindings.push({ code: 'CHECK_STATIC_EVIDENCE_MISSING', message: 'Check requires static-check evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide static-check evidence.' });
         if (reviewCapabilityFor(input.capabilities) === 'unsupported') evidenceFindings.push({ code: 'INDEPENDENT_REVIEW_UNAVAILABLE', message: 'The host explicitly reports no independent review subagent capability.', artifact: `${spec.id}/check.md`, nextStep: 'Use a host with independent subagent review support; self-review is not a substitute.' });
-        const gate = await evaluateCheckGate({ delivery, specId: spec.id, artifacts });
+        const gate = await evaluateCheckGate({ delivery, specId: spec.id, artifacts, checkSnapshot });
         const findings = [...(gate.ok ? [] : gate.findings), ...evidenceFindings];
         const nextSpecState = findings.length === 0 ? 'DONE' as const : 'CODE' as const;
         const updated = { ...delivery, specs: delivery.specs.map((candidate) => candidate.id === spec.id ? { ...candidate, state: nextSpecState, ...(findings.length === 0 ? { reviewCheckHash: hash } : {}) } : candidate) };

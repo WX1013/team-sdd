@@ -115,7 +115,8 @@ export function effectiveRouteSkills(
       ? [...remaining, 'executing-plans']
       : remaining;
   }
-  return route.skills.includes('subagent-driven-development')
-    ? route.skills.filter((skill) => skill !== 'executing-plans')
-    : [...route.skills];
+  const remaining = route.skills.filter((skill) => skill !== 'executing-plans');
+  return route.skills.includes('executing-plans') && !remaining.includes('subagent-driven-development')
+    ? [...remaining, 'subagent-driven-development']
+    : remaining;
 }

@@ -14,7 +14,7 @@ import type {
   WorkflowEvent,
 } from '../domain/types.js';
 import { evaluateDesignGate, evaluateRequirementGate } from '../gates/requirements.js';
-import { evaluateCheckGate, evaluateDeliveryCheckGate, evaluatePlanGate, evaluateSpecGate } from '../gates/specs.js';
+import { acceptedReviewFindings, evaluateCheckGate, evaluateDeliveryCheckGate, evaluatePlanGate, evaluateSpecGate } from '../gates/specs.js';
 import type { GateResult } from '../gates/types.js';
 import { resolveActivity } from '../runtime/next-context.js';
 import { LocalDeliveryRepository, LocalEventRepository } from '../storage/local-repositories.js';
@@ -454,16 +454,9 @@ export async function auditDelivery(input: {
     if (approvalFinding) findings.push(approvalFinding);
   }
 
-  // Old DONE Specs have no reviewCheckHash and remain explicitly historical/unknown.
-  // New accepted reports are pinned so later edits/deletion cannot silently erase the review.
-  for (const spec of input.delivery.specs) {
-    if (!spec.reviewCheckHash) continue;
-    try {
-      const hash = await artifacts.hash({ deliveryId: input.delivery.id, specId: spec.id, kind: 'check' });
-      if (hash !== spec.reviewCheckHash) findings.push(finding('SPEC_REVIEW_RECORD_STALE', `${spec.id} review report changed after acceptance.`, `${spec.id}/check.md`, 'Restore the accepted report or obtain a fresh review through the workflow.'));
-    } catch {
-      findings.push(finding('SPEC_REVIEW_RECORD_STALE', `${spec.id} accepted review report is missing.`, `${spec.id}/check.md`, 'Restore the accepted review report.'));
-    }
+  // CI's active Delivery Check Gate already checks these same accepted reports.
+  if (input.mode !== 'ci' || input.delivery.state !== 'CHECK') {
+    findings.push(...await acceptedReviewFindings({ delivery: input.delivery, artifacts }));
   }
 
   if (input.mode === 'ci') {

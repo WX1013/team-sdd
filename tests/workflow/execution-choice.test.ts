@@ -2,7 +2,8 @@ import { LocalDeliveryRepository } from '../../src/storage/local-repositories.js
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import { ArtifactStore, sha256 } from '../../src/artifacts/artifact-store.js';
 import { runCli } from '../../src/cli.js';
 import { createSddService } from '../../src/workflow/service.js';
 import { createToolHandlers } from '../../src/mcp/tools.js';
@@ -37,6 +38,18 @@ it('records a human Delivery choice once and resolves it above changed project d
   await expect(service.selectExecution({ deliveryId: 'DLV-001', method: 'superpowers', delegation: 'inline', selectedBy: 'developer' }))
     .rejects.toMatchObject({ code: 'EXECUTION_ALREADY_SELECTED' });
   expect((await service.events({ deliveryId: 'DLV-001' })).filter(event => event.type === 'execution.selected')).toHaveLength(1);
+});
+
+it('records at most one execution selection across concurrent services', async () => {
+  const { root, service } = await setup();
+  const choice = { deliveryId: 'DLV-001', method: 'native', delegation: 'inline', selectedBy: 'developer' } as const;
+  const calls = await Promise.allSettled([service.selectExecution(choice), createSddService({ root }).selectExecution(choice)]);
+  expect(calls.some(result => result.status === 'fulfilled')).toBe(true);
+  for (const result of calls) {
+    if (result.status === 'rejected') expect(result.reason).toMatchObject({ code: 'EXECUTION_SELECTION_IN_PROGRESS' });
+  }
+  await expect(service.selectExecution(choice)).resolves.toEqual({ ok: true });
+  expect((await service.events({ deliveryId: choice.deliveryId })).filter(event => event.type === 'execution.selected')).toHaveLength(1);
 });
 
 it('requires the selected method and a real review record, preserving Spec approvals during execution', async () => {
@@ -77,11 +90,30 @@ it('requires the selected method and a real review record, preserving Spec appro
   await writeFile(join(pack, 'spec.md'), spec + '\nChanged after approval');
   await expect(submitCheck(true)).resolves.toMatchObject({ accepted: false, findings: expect.arrayContaining([expect.objectContaining({ code: 'SPEC_APPROVAL_MISSING' })]) });
   await writeFile(join(pack, 'spec.md'), spec);
-  await expect(submitCheck(true)).resolves.toMatchObject({ accepted: true, specState: 'DONE' });
-  expect((await service.getStatus({ deliveryId: 'DLV-001' })).delivery.specs[0]?.reviewCheckHash).toMatch(/^sha256:/);
+  const readArtifact = ArtifactStore.prototype.read;
+  let checkReads = 0;
+  const readSpy = vi.spyOn(ArtifactStore.prototype, 'read').mockImplementation(function (this: ArtifactStore, reference) {
+    if (reference.specId === 'SP-001' && reference.kind === 'check' && ++checkReads > 1) return Promise.resolve(check);
+    return readArtifact.call(this, reference);
+  });
+  try {
+    await expect(submitCheck(true)).resolves.toMatchObject({ accepted: true, specState: 'DONE' });
+    expect(checkReads).toBe(1);
+  } finally {
+    readSpy.mockRestore();
+  }
+  expect((await service.getStatus({ deliveryId: 'DLV-001' })).delivery.specs[0]?.reviewCheckHash).toBe(sha256(check + review));
   // A backend-only Delivery may finish without pretending that the frontend was tested.
   await writeFile(join(base, 'check.md'), '# Delivery Check\n\nRequirement Coverage: 100%\n\nLocal integration PASS\nRegression PASS\nDelivery Acceptance PASS\n\nExternal E2E: not in scope, frontend owned by another developer');
-  await expect(service.submitArtifact({ deliveryId: 'DLV-001', kind: 'check' })).resolves.toMatchObject({ accepted: true, deliveryState: 'DONE' });
+  const submitDeliveryCheck = () => service.submitArtifact({ deliveryId: 'DLV-001', kind: 'check' });
+  const eventsBefore = await service.events({ deliveryId: 'DLV-001' });
+  await writeFile(join(pack, 'check.md'), check);
+  await expect(submitDeliveryCheck()).resolves.toMatchObject({ accepted: false, deliveryState: 'CHECK', findings: expect.arrayContaining([expect.objectContaining({ code: 'SPEC_REVIEW_RECORD_STALE' })]) });
+  await rm(join(pack, 'check.md'));
+  await expect(submitDeliveryCheck()).resolves.toMatchObject({ accepted: false, deliveryState: 'CHECK', findings: expect.arrayContaining([expect.objectContaining({ code: 'SPEC_REVIEW_RECORD_STALE' })]) });
+  expect(await service.events({ deliveryId: 'DLV-001' })).toEqual(eventsBefore);
+  await writeFile(join(pack, 'check.md'), check + review);
+  await expect(submitDeliveryCheck()).resolves.toMatchObject({ accepted: true, deliveryState: 'DONE' });
   await writeFile(join(pack, 'check.md'), check);
   const audit = await service.verify({ deliveryId: 'DLV-001' });
   expect(audit).toMatchObject({ ok: false, findings: expect.arrayContaining([expect.objectContaining({ code: 'SPEC_REVIEW_RECORD_STALE' })]) });

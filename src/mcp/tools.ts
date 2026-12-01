@@ -66,7 +66,7 @@ export function createToolHandlers() {
     },
     async sdd_next(input: unknown): Promise<ToolResult<unknown>> {
       const parsed = parse(nextInputSchema, input); if ('ok' in parsed) return parsed;
-      try { return { ok: true, data: await createSddService({ root: parsed.root }).getNext({ deliveryId: parsed.deliveryId, capabilities: parsed.capabilities }) }; } catch (error) { return toolError(error); }
+      try { return { ok: true, data: await createSddService({ root: parsed.root }).getNext({ deliveryId: parsed.deliveryId, capabilities: { mcp: true, ...parsed.capabilities } }) }; } catch (error) { return toolError(error); }
     },
     async sdd_verify(input: unknown): Promise<ToolResult<unknown>> {
       const parsed = parse(verifyInputSchema, input); if ('ok' in parsed) return parsed;
@@ -91,7 +91,7 @@ export function createToolHandlers() {
       const parsed = parse(contextInputSchema, input); if ('ok' in parsed) return parsed;
       try {
         const service = createSddService({ root: parsed.root });
-        return { ok: true, data: await createAgentContextService(service).getContext({ deliveryId: parsed.deliveryId, capabilities: parsed.capabilities }) };
+        return { ok: true, data: await createAgentContextService(service).getContext({ deliveryId: parsed.deliveryId, capabilities: { mcp: true, ...parsed.capabilities } }) };
       } catch (error) { return toolError(error); }
     },
     async sdd_assess_design(input: unknown): Promise<ToolResult<unknown>> {

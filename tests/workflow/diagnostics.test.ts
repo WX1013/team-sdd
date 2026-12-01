@@ -107,7 +107,9 @@ exit 128
 
     await expect(createSddService({ root }).init()).resolves.toEqual({ ok: true });
     expect(process.env.LC_ALL).toBe('zh_CN.UTF-8');
-    await expect(readFile(join(root, '.sdd/config.yaml'), 'utf8')).resolves.toContain('strategy: auto');
+    const config = await readFile(join(root, '.sdd/config.yaml'), 'utf8');
+    expect(config).toContain('method: superpowers');
+    expect(config).toContain('delegation: auto');
     await expect(access(join(root, '.githooks/pre-commit'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 

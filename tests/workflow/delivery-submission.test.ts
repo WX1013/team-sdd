@@ -37,6 +37,11 @@ describe('Delivery artifact submission', () => {
       deliveryState: 'DESIGN',
       findings: [],
     });
+    const events = await service.events({ deliveryId: 'DLV-001' });
+    await expect(service.submitArtifact({ deliveryId: 'DLV-001', kind: 'requirement' }))
+      .rejects.toMatchObject({ code: 'ARTIFACT_SUBMISSION_NOT_ALLOWED' });
+    expect(await service.events({ deliveryId: 'DLV-001' })).toEqual(events);
+    await expect(service.getStatus({ deliveryId: 'DLV-001' })).resolves.toMatchObject({ delivery: { state: 'DESIGN' } });
   });
 
   it('returns context from next without changing an otherwise valid Requirement state', async () => {

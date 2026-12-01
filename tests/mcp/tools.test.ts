@@ -45,9 +45,14 @@ describe('Team SDD MCP Tool adapters', () => {
     const service = createSddService({ root });
     await service.createDelivery({ id: 'DLV-001', title: 'Records', type: 'APPLICATION_INIT' });
 
-    await expect(createToolHandlers().sdd_next({ root, deliveryId: 'DLV-001' })).resolves.toMatchObject({
+    const tools = createToolHandlers();
+    await expect(tools.sdd_next({ root, deliveryId: 'DLV-001' })).resolves.toMatchObject({
       ok: true,
-      data: { skillRuntime: { provider: 'team-sdd', skills: ['requirement'], adapter: 'prompt' } },
+      data: { skillRuntime: { provider: 'team-sdd', skills: ['requirement'], adapter: 'mcp' } },
+    });
+    await expect(tools.sdd_next({ root, deliveryId: 'DLV-001', capabilities: { mcp: false } })).resolves.toMatchObject({
+      ok: true,
+      data: { skillRuntime: { adapter: 'prompt' } },
     });
   });
 

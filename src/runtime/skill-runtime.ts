@@ -89,11 +89,11 @@ export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSk
 
   const skills = method === 'native' ? [...route.skills] : effectiveRouteSkills(logicalSkill, route, execution);
   const independentReviewRequired = input.specReview ?? requiresIndependentReview(input.activity);
-  const instructions = input.deliveryCheck ? [...deliveryCheckInstructions] : nativeExecution
-    ? nativeExecutionInstructions(logicalSkill, delegation)
+  const instructions = input.deliveryCheck ? deliveryCheckInstructions(input.capabilities.mcp) : nativeExecution
+    ? nativeExecutionInstructions(logicalSkill, execution, input.capabilities.mcp)
     : [
         ...routeInstructions(route.provider, skills),
-        ...(logicalSkill === 'implementation' ? [implementationDispatchInstruction(execution === 'inline' ? 'inline' : delegation)] : []),
+        ...(logicalSkill === 'implementation' ? [implementationDispatchInstruction(execution)] : []),
         ...(isNativeExecutionSkill(logicalSkill) ? [
           '与 Team SDD 的衔接：只产出 Context 指定路径的文件；不另起审批、平行设计或自动合并发布。按完整 Spec 集中独立审查，不按微任务启动重复审查者。',
           '计划只写 AC 对应步骤、测试意图与验证，不预写完整实现；PLAN 由当前模型完成，独立实现审查留到整个 Spec 完成之后。',
@@ -110,9 +110,9 @@ export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSk
     method,
     delegation,
     executionSource,
-    implementationDispatch: delegation === 'inline' ? 'none' : 'allowed',
+    implementationDispatch: execution === 'inline' ? 'none' : 'allowed',
     independentReviewRequired,
-    instructions: isNativeExecutionSkill(logicalSkill) && executionSource === 'project' && !input.deliveryCheck ? [...executionSelectionInstructions, ...instructions] : instructions,
+    instructions: isNativeExecutionSkill(logicalSkill) && executionSource === 'project' && !input.deliveryCheck ? [...executionSelectionInstructions(input.capabilities.mcp), ...instructions] : instructions,
     blockers,
   };
 }

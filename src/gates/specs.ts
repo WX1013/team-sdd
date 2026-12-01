@@ -195,10 +195,10 @@ export async function evaluatePlanGate(input: PackGateInput): Promise<GateResult
   return findings.length === 0 ? { ok: true } : { ok: false, findings };
 }
 
-export async function evaluateCheckGate(input: PackGateInput): Promise<GateResult> {
+export async function evaluateCheckGate(input: PackGateInput & { checkSnapshot?: string }): Promise<GateResult> {
   let check = '';
   try {
-    check = await input.artifacts.read({ deliveryId: input.delivery.id, specId: input.specId, kind: 'check' });
+    check = input.checkSnapshot ?? await input.artifacts.read({ deliveryId: input.delivery.id, specId: input.specId, kind: 'check' });
   } catch {
     return { ok: false, findings: [finding('CHECK_ARTIFACT_MISSING', 'Check artifact is missing.', `${input.specId}/check.md`, 'Create check.md with fresh verification evidence.')] };
   }
@@ -234,8 +234,24 @@ export async function evaluateCheckGate(input: PackGateInput): Promise<GateResul
   return findings.length === 0 ? { ok: true } : { ok: false, findings };
 }
 
-export async function evaluateDeliveryCheckGate(input: SpecGateInput & { evidence?: DeliveryCheckEvidence }): Promise<GateResult> {
+export async function acceptedReviewFindings({ delivery, artifacts }: SpecGateInput): Promise<GateFinding[]> {
   const findings: GateFinding[] = [];
+  for (const spec of delivery.specs) {
+    // Pre-existing DONE Specs may not have an accepted-report marker.
+    if (!spec.reviewCheckHash) continue;
+    const reference = { deliveryId: delivery.id, specId: spec.id, kind: 'check' } as const;
+    try {
+      if (await artifacts.hasCurrentHash(reference, spec.reviewCheckHash)) continue;
+      findings.push(finding('SPEC_REVIEW_RECORD_STALE', `${spec.id} review report changed after acceptance.`, `${spec.id}/check.md`, 'Restore the exact accepted review report.'));
+    } catch {
+      findings.push(finding('SPEC_REVIEW_RECORD_STALE', `${spec.id} accepted review report could not be read.`, `${spec.id}/check.md`, 'Restore the exact accepted review report.'));
+    }
+  }
+  return findings;
+}
+
+export async function evaluateDeliveryCheckGate(input: SpecGateInput & { evidence?: DeliveryCheckEvidence }): Promise<GateResult> {
+  const findings = await acceptedReviewFindings(input);
   let check = '';
   try {
     check = await input.artifacts.read({ deliveryId: input.delivery.id, kind: 'check' });
