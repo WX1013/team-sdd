@@ -93,7 +93,7 @@ const projectConfigSchema = z.preprocess((raw) => {
 
 export const defaultProjectConfig: ProjectConfig = {
   version: 1,
-  execution: { method: 'superpowers', delegation: 'auto' },
+  execution: { method: 'native', delegation: 'auto' },
   checks: {
     test: ['npm', 'test'],
     typecheck: ['npm', 'run', 'typecheck'],
@@ -138,7 +138,17 @@ export async function readProjectConfig(root: string): Promise<ProjectConfig> {
   return result.data;
 }
 
-export async function writeProjectConfig(root: string, config: ProjectConfig): Promise<void> {
+export async function initializeProjectConfig(root: string): Promise<void> {
+  try {
+    await writeProjectConfig(root, defaultProjectConfig, 'wx');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    // Validate existing config without replacing project choices or comments.
+    await readProjectConfig(root);
+  }
+}
+
+export async function writeProjectConfig(root: string, config: ProjectConfig, flag = 'w'): Promise<void> {
   const directory = join(root, '.sdd');
   await assertProjectConfigPathsSafe(root);
   await mkdir(directory, { recursive: true });
@@ -147,5 +157,5 @@ export async function writeProjectConfig(root: string, config: ProjectConfig): P
   const document = logicalSkills === undefined
     ? base
     : { ...base, logical_skills: logicalSkills };
-  await writeFile(configPath(root), stringify(document), 'utf8');
+  await writeFile(configPath(root), stringify(document), { encoding: 'utf8', flag });
 }

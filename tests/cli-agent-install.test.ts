@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -35,14 +35,39 @@ function createDependencies(): { dependencies: CliDependencies; sync: ReturnType
 }
 
 describe('Agent installation CLI', () => {
-  it('keeps init Core-only when no Agent option is supplied', async () => {
+  it('synchronizes shared Skills when no Agent option is supplied', async () => {
     const root = await createRoot();
     const { dependencies, sync } = createDependencies();
 
     const result = await runCli(['init'], root, dependencies);
 
     expect(result.exitCode).toBe(0);
-    expect(sync).not.toHaveBeenCalled();
+    expect(sync).toHaveBeenCalledWith({ root, agents: [] });
+    expect(result.stdout).toContain('.agents/skills/team-sdd/SKILL.md');
+    expect(result.stdout).toContain('No host adapter or MCP was configured by this command');
+  });
+
+  it('installs the local package and shared Skills without selecting a brand', async () => {
+    const root = await createRoot();
+    const install = vi.fn(async () => undefined);
+    const result = await runCli(['init', '--install'], root, { installCurrentPackage: install });
+    expect(result).toMatchObject({ exitCode: 0 });
+    expect(install).toHaveBeenCalledWith(expect.objectContaining({ root, packageName: '@zbp/sdd' }));
+    const guide = join(root, '.agents/skills/team-sdd/SKILL.md');
+    await expect(readFile(guide, 'utf8')).resolves.toContain('npx sdd agent context');
+    for (const path of ['.mcp.json', '.claude', '.codebuddy', '.agents/plugins']) {
+      await expect(access(join(root, path))).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+    await runCli(['config', 'set', 'execution.method', 'superpowers'], root);
+    const configPath = join(root, '.sdd/config.yaml');
+    const config = await readFile(configPath, 'utf8');
+    await expect(runCli(['init'], root)).resolves.toMatchObject({ exitCode: 0 });
+    await expect(readFile(configPath, 'utf8')).resolves.toBe(config);
+    await rm(guide);
+    const doctor = await runCli(['doctor', '--json'], root);
+    expect(JSON.parse(doctor.stdout).findings).toContainEqual(expect.objectContaining({ code: 'SHARED_SKILL_UNAVAILABLE' }));
+    await expect(runCli(['agents', 'sync'], root)).resolves.toMatchObject({ exitCode: 0 });
+    await expect(readFile(guide, 'utf8')).resolves.toContain('npx sdd agent context');
   });
 
   it('installs then synchronizes selected adapters and registers Codex only when explicit', async () => {

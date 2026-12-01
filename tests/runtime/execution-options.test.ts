@@ -17,7 +17,7 @@ it.each(['superpowers', 'native'] as const)('keeps inline %s implementation sepa
 it('native method does not erase pre-execution instructions, and Delivery CHECK does not start another Spec review', () => {
   const delivery = { id: 'DLV-001' as const, title: 'Records', state: 'CHECK' as const, specs: [] };
   expect(resolveSkillRuntime({ activity: 'REQUIREMENT', method: 'native', capabilities: defaultCapabilities }).instructions)
-    .toContain('Invoke team-sdd:requirement.');
+    .toContain('Read .agents/skills/requirement/SKILL.md (or the installed team-sdd:requirement Skill).');
   const context = buildAgentContext({ delivery, activity: 'CHECK', artifacts: [], blockers: [], capabilities: { subagents: false } });
   expect(context.independentReviewRequired).toBe(false);
   expect(context.blockers).not.toContainEqual(expect.objectContaining({ code: 'INDEPENDENT_REVIEW_UNAVAILABLE' }));
@@ -39,4 +39,11 @@ it('uses the delegating executor even when the custom route only lists the inlin
   const runtime = resolveSkillRuntime({ activity: 'CODE', delegation: 'subagent', routes, capabilities: { ...defaultCapabilities, subagents: true } });
   expect(runtime.skills).toEqual(['subagent-driven-development']);
   expect(runtime.implementationDispatch).toBe('allowed');
+});
+
+it('does not start a new check or ask for an execution choice on a completed Delivery', () => {
+  const runtime = resolveSkillRuntime({ activity: 'DONE', method: 'native', capabilities: defaultCapabilities });
+  expect(runtime.skills).toEqual([]);
+  expect(runtime.instructions).toEqual(['Delivery is complete. No further action is required.']);
+  expect(runtime.independentReviewRequired).toBe(false);
 });

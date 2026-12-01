@@ -5,7 +5,7 @@ export type AgentSelection = readonly AgentName[];
 
 export type AgentInstallManifest = {
   version: 1;
-  files: Record<string, { sha256: string; agent: AgentName }>;
+  files: Record<string, { sha256: string; agent: AgentName | 'shared' }>;
 };
 
 export type ProjectAgentSyncResult = {

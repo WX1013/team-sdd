@@ -11,7 +11,7 @@ description: 为已批准需求基线编写 Team SDD 技术方案。当 sdd-next
 
 ## 工作流
 
-1. 使用工作区绝对路径、`deliveryId` 与可用能力调用 `sdd_get_context`。确认需求基线可用，只写入 Context 返回的设计产物路径。
+1. 运行 `npx sdd agent context <Delivery ID> --json`，或在 MCP 已配置时调用 `sdd_get_context`。确认需求基线可用，只写入 Context 返回的设计产物路径。
 2. 在选择方案前检查当前仓库的代码、运行时约束与既有契约。用户或交付指定了参考项目时，阅读该项目的分层、响应封装、迁移、字典和数据分类做法。
 3. 动笔前读取 Skill 同目录的 `references/technical-design.md`。直接从 Team SDD 源仓库使用此 Skill 时，读取仓库根目录的 `templates/design/technical-design.md`。以模板作为评审内容清单，完成 Context 提供的全部设计章节。
    - 在 `System Boundary` 写需求文档链接、背景、目标和术语表。
@@ -20,7 +20,7 @@ description: 为已批准需求基线编写 Team SDD 技术方案。当 sdd-next
 4. 在 `Requirement Coverage` 中，为每一项已覆盖需求逐字复制 `requirement.md` 的 `- 编号：<值>` 行。同一编号只保留一行。不得重新编号、简写或改变来源编号格式。
 5. 将产品意图与技术选择分开。缺失或冲突的需求决定若改变可观察行为，应退回 Requirement 澄清。
 6. Test Strategy 将关键行为与风险映射到可执行或可观察证据。变更既有契约时，Compatibility / Migration 说明发布、迁移与回滚。
-7. 设计可执行后调用 `sdd_submit_artifact`。先解决所有 Gate findings 再重新提交。没有明确授权不得编辑 Delivery 元数据或批准产物。产物中不得出现 `TBD` 或 `TODO`。
+7. 设计可执行后使用 `npx sdd submit <Delivery ID> design`（或 MCP `sdd_submit_artifact`）。先解决所有 Gate findings 再重新提交。没有明确授权不得编辑 Delivery 元数据或批准产物。产物中不得出现 `TBD` 或 `TODO`。
 
 ## 数据分类
 

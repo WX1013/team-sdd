@@ -34,7 +34,7 @@ it('records a human Delivery choice once and resolves it above changed project d
   const context = await createAgentContextService(service).getContext({ deliveryId: 'DLV-001', capabilities: { subagents: true } });
   expect(context.executionChoice).toMatchObject({ method: 'native', delegation: 'inline', source: 'delivery' });
   // Execution settings must not replace the Requirement skill.
-  expect(context.skillRuntime.instructions).toContain('Invoke team-sdd:requirement.');
+  expect(context.skillRuntime.instructions).toContain('Read .agents/skills/requirement/SKILL.md (or the installed team-sdd:requirement Skill).');
   await expect(service.selectExecution({ deliveryId: 'DLV-001', method: 'superpowers', delegation: 'inline', selectedBy: 'developer' }))
     .rejects.toMatchObject({ code: 'EXECUTION_ALREADY_SELECTED' });
   expect((await service.events({ deliveryId: 'DLV-001' })).filter(event => event.type === 'execution.selected')).toHaveLength(1);

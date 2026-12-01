@@ -1,30 +1,32 @@
 ---
 name: team-sdd
-description: Operate a Team SDD Delivery through the installed Team SDD MCP tools. Use for requests to create or advance a Delivery, author Requirement, Design, Spec, Plan, or Check artifacts, inspect workflow status, resolve Gate findings, or report governed implementation progress.
+description: 使用 Team SDD 创建、继续或检查受治理的 Delivery。用户说“按 Team SDD 开始交付”“继续 DLV-…”，或需要查看审批、阻塞、产物和下一步时使用。支持仅有终端和文件访问的 Agent，也可通过已配置的 MCP 操作。
 ---
 
-# Team SDD
+# Team SDD 工作流
 
-Use the Team SDD MCP server as the workflow authority. The server owns workflow state, Gate evaluation, and artifact submission; do not reproduce those rules in chat or edit its metadata directly.
+Core 是状态、审批和门禁的唯一权威；Skill 负责解释下一步、编写产物和执行验证。更换 Agent 时继续使用同一项目、同一 Delivery ID，不重复建单、审批或选择执行方式。
 
-## Operating procedure
+## 开始或继续
 
-1. Call `sdd_get_context` with the active workspace's absolute `root`, `deliveryId`, and available Codex capabilities.
-2. Resolve reported capability gaps and Gate blockers before writing any governed artifact.
-3. Read and write only the artifact paths returned in the Context. Keep implementation work within the Delivery's current activity and acceptance criteria.
-4. After writing an artifact or collecting Check evidence, call `sdd_submit_artifact`. Treat `{ ok: false, findings }` as required follow-up work and submit again only after resolving them.
-5. Never edit Delivery state or append workflow events directly. Only call `sdd_approve` with explicit authorization, and claim workflow completion only after a successful Core result.
+1. 通用入口是在项目根目录使用 `npx sdd`。创建前核对 Delivery ID、标题和类型，再运行 `npx sdd new <Delivery ID> --title "<标题>" --type <APPLICATION_INIT|FEATURE_CHANGE>`。已有 ID 时先读状态，不再创建。
+2. 用 `npx sdd agent context <Delivery ID> --json` 获取当前阶段、规范产物路径、模板、执行指引和阻塞项；也可用 `npx sdd status <Delivery ID>` 或 `npx sdd next <Delivery ID>` 检查状态。只有确认宿主支持时才加 `--subagents`；明确不支持时用 `--no-subagents`。不确定就不传。
+3. 如果已配置并可调用 Team SDD MCP，可以改用 `sdd_new`、`sdd_get_context`、`sdd_next`、`sdd_status` 等工具。传入真实的宿主能力和当前项目绝对路径。MCP 不可用时走 CLI；创建 Spec Pack 仍用 CLI。文件已安装不等于宿主已发现或验证。
+4. 写入前说清当前阶段、要处理的产物和预期结果。按 Context 的路径和当前阶段工作；“缺少当前产物”通常表示要先编写它，不等于可以跳过尚未满足的前置条件或人工决定。Context 指向以下阶段 Skill 时，只读相关文件：
+   - [需求分析](../requirement/SKILL.md)
+   - [技术设计](../technical-design/SKILL.md)
+   - [Spec 拆分](../spec-split/SKILL.md)
+5. 只在已有明确人工授权时提交审批（CLI `npx sdd approve <Delivery ID> <requirement|design|spec> --by "<确认人>"`，或 MCP `sdd_approve`）。需要决定是否跳过设计时，先取得人的决定，再用 `npx sdd design decide` 或对应 MCP 工具记录。产物完成后按 Context 提交（CLI `npx sdd submit` 或 MCP `sdd_submit_artifact`）。拒绝或门禁失败并不代表状态已推进；修复或等待授权后再提交。
+6. 进入执行前，向开发者说明 `native`（无需 Superpowers）与 `superpowers` 的选择及实际委派能力；取得确认后按 Context 保存选择。后续遵守 Core 返回的 Plan、Code、Check 指引。无法完成独立审查时，写明阻塞，用支持该能力的宿主继续同一 Delivery；不能以自审替代，也不能编造证据。
+7. 提交后重新读取 Context。不要直接修改 `.sdd`、`delivery.yaml`、审批或事件日志，也不要在 Core 未成功时称已完成。
 
-## Tool use
+## 平台接入（按需阅读）
 
-- Use `sdd_new` only to create a requested Delivery.
-- Use `sdd_status`, `sdd_next`, and `sdd_verify` to inspect workflow state without mutating it.
-- Use `sdd_submit_artifact` as the sole artifact submission boundary.
-- Use `sdd_get_context` again whenever the Delivery state changes, before starting the next activity.
+- 正元一站式表单、流程或审批：[一站式对接 Skill](../zbp-aio-integration/SKILL.md)。
+- 正元消息引擎发送通知：[消息引擎对接 Skill](../zbp-message-integration/SKILL.md)。
 
-If a tool returns `{ ok: false, error }`, report the error and correct its input or workspace condition. Do not treat it as a Gate finding or invent a state transition.
+平台指引补充当前阶段，不替代 Core 门禁。本方完成、契约兼容证据和真实联调分别记录，Mock 不等于联调。
 
+## 向用户汇报
 
-## 执行阶段衔接
-
-执行选择、原生流程和固定独立审查由 Core 返回的 Context/skillRuntime.instructions 统一定义；不要在适配器中另设策略。选择需要人工确认时，取得授权后调用 sdd_select_execution。提交检查时，如实传递宿主 capabilities.subagents；审查记录格式与阻塞处理以 Context 为准。
+先给易读的摘要：**当前阶段 → 本次做了什么 → 哪些产物可以打开 → 下一步**。链接到实际文件，并区分已写入、已提交和已通过；测试没跑就写没跑。若阻塞，保留必要的错误码，用中文说明原因、由谁处理及下一步。不直接贴原始 JSON 或工具响应。

@@ -30,9 +30,7 @@ describe('Nexus publish package', () => {
     expect(manifest.files).toEqual([
       'dist',
       'templates',
-      'plugins/team-sdd/skills/technical-design',
-      'plugins/team-sdd/skills/zbp-aio-integration',
-      'plugins/team-sdd/skills/zbp-message-integration',
+      'plugins/team-sdd/skills',
       'README.md',
     ]);
   });
@@ -45,6 +43,9 @@ describe('Nexus publish package', () => {
     expect(paths).toEqual(expect.arrayContaining([
       'dist/cli.js',
       'dist/mcp-server.js',
+      'plugins/team-sdd/skills/team-sdd/SKILL.md',
+      'plugins/team-sdd/skills/requirement/SKILL.md',
+      'plugins/team-sdd/skills/spec-split/SKILL.md',
       'plugins/team-sdd/skills/technical-design/SKILL.md',
       'plugins/team-sdd/skills/zbp-aio-integration/SKILL.md',
       'plugins/team-sdd/skills/zbp-aio-integration/references/boot-contract.md',
@@ -78,7 +79,8 @@ describe('Nexus publish package', () => {
     expect(readme).toContain('### Claude Code 命令行');
     expect(readme).toContain('/sdd:new DLV-001 "会员中心 V1" APPLICATION_INIT');
     expect(readme).toContain('/sdd-new DLV-001 "会员中心 V1" APPLICATION_INIT');
-    expect(readme).toContain('`npx sdd` 是备用入口');
+    expect(readme).toContain('`npx sdd` 是通用入口');
+    expect(readme).toContain('npx @zbp/sdd init --install');
     expect(readme).toContain('### 更新 Team SDD');
     expect(readme).toContain('npm install -D @zbp/sdd@latest');
     expect(readme).toContain('### 命令参考');

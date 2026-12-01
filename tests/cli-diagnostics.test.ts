@@ -196,7 +196,7 @@ describe('diagnostic CLI commands', () => {
     expect(updated.stdout).toContain('execution.delegation: subagent');
     await expect(createSddService({ root }).getConfig()).resolves.toEqual({
       version: 1,
-      execution: { method: 'superpowers', delegation: 'subagent' },
+      execution: { method: 'native', delegation: 'subagent' },
       checks: {
         test: ['npm', 'test'],
         typecheck: ['npm', 'run', 'typecheck'],

@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import { DomainError } from '../domain/errors.js';
 import { agentNames, type AgentInstallManifest, type AgentName, type AgentSelection, type ProjectAgentInspection, type ProjectAgentInstaller, type ProjectAgentSyncResult } from './types.js';
 
-const managedMarker = '<!-- Team SDD managed: v1 -->';
 const manifestRelativePath = '.sdd/runtime/agent-installations.json';
 const mcpRelativePath = '.mcp.json';
 const teamSddMcpServer = {
@@ -14,7 +13,29 @@ const teamSddMcpServer = {
   args: ['node_modules/@zbp/sdd/dist/mcp-server.js'],
 };
 
-type ManagedFile = { agent: AgentName; source: string; destination: string };
+type ManagedFile = { agent: AgentName | 'shared'; source: string; destination: string };
+
+// Keep the plugin and project distributions on the same authored Skill files.
+const sharedSkillAssets = {
+  'team-sdd': [],
+  requirement: [],
+  'technical-design': ['technical-design.md'],
+  'spec-split': [],
+  'zbp-aio-integration': ['boot-contract.md', 'iframe-contract.md', 'verification.md'],
+  'zbp-message-integration': ['send-contract.md', 'verification.md'],
+} as const;
+
+function skillAssets(name: keyof typeof sharedSkillAssets, destinationRoot: string, agent: ManagedFile['agent']): ManagedFile[] {
+  const sourceRoot = `../plugins/team-sdd/skills/${name}`;
+  return [
+    { agent, source: `${sourceRoot}/SKILL.md`, destination: `${destinationRoot}/${name}/SKILL.md` },
+    ...sharedSkillAssets[name].map((reference) => ({
+      agent,
+      source: name === 'technical-design' ? `design/${reference}` : `${sourceRoot}/references/${reference}`,
+      destination: `${destinationRoot}/${name}/references/${reference}`,
+    })),
+  ];
+}
 
 function packageTemplateRoot(): string {
   return resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'templates');
@@ -121,7 +142,8 @@ function isLegacyTeamSddMarketplacePlugin(value: unknown): boolean {
 
 function outputFiles(templateRoot: string, agents: AgentSelection): ManagedFile[] {
   const actions = ['new', 'status', 'next', 'approve', 'doctor'] as const;
-  const files: ManagedFile[] = [];
+  const files = (Object.keys(sharedSkillAssets) as (keyof typeof sharedSkillAssets)[])
+    .flatMap((name) => skillAssets(name, '.agents/skills', 'shared'));
   if (agents.includes('claude')) {
     for (const action of actions) files.push({ agent: 'claude', source: `claude/commands/sdd/${action}.md`, destination: `.claude/commands/sdd/${action}.md` });
     files.push({ agent: 'claude', source: 'claude/skills/team-sdd/SKILL.md', destination: '.claude/skills/team-sdd/SKILL.md' });
@@ -133,30 +155,9 @@ function outputFiles(templateRoot: string, agents: AgentSelection): ManagedFile[
   if (agents.includes('codex')) {
     files.push({ agent: 'codex', source: 'codex/plugins/team-sdd/.codex-plugin/plugin.json', destination: '.agents/plugins/team-sdd/.codex-plugin/plugin.json' });
     files.push({ agent: 'codex', source: 'codex/plugins/team-sdd/.mcp.json', destination: '.agents/plugins/team-sdd/.mcp.json' });
-    files.push(
-      {
-        agent: 'codex',
-        source: '../plugins/team-sdd/skills/technical-design/SKILL.md',
-        destination: '.agents/plugins/team-sdd/skills/technical-design/SKILL.md',
-      },
-      {
-        agent: 'codex',
-        source: 'design/technical-design.md',
-        destination: '.agents/plugins/team-sdd/skills/technical-design/references/technical-design.md',
-      },
-    );
-    const integrationSkills = [
-      { name: 'zbp-aio-integration', references: ['boot-contract.md', 'iframe-contract.md', 'verification.md'] },
-      { name: 'zbp-message-integration', references: ['send-contract.md', 'verification.md'] },
-    ];
-    for (const { name, references } of integrationSkills) {
-      for (const path of ['SKILL.md', ...references.map((reference) => `references/${reference}`)]) {
-        files.push({
-          agent: 'codex',
-          source: `../plugins/team-sdd/skills/${name}/${path}`,
-          destination: `.agents/plugins/team-sdd/skills/${name}/${path}`,
-        });
-      }
+    // Preserve existing Codex plugin paths; these are generated copies, not a second source.
+    for (const name of ['technical-design', 'zbp-aio-integration', 'zbp-message-integration'] as const) {
+      files.push(...skillAssets(name, '.agents/plugins/team-sdd/skills', 'codex'));
     }
     for (const action of actions) files.push({ agent: 'codex', source: `codex/plugins/team-sdd/skills/sdd-${action}/SKILL.md`, destination: `.agents/plugins/team-sdd/skills/sdd-${action}/SKILL.md` });
   }
@@ -188,7 +189,7 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
     const findings: ProjectAgentInspection[] = [];
     for (const file of outputFiles(templateRoot, input.agents)) {
       const current = await readOptionalFile(input.root, file.destination);
-      if (!current) {
+      if (current === undefined) {
         findings.push({ path: file.destination, status: 'missing' });
         continue;
       }
@@ -209,7 +210,7 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
     for (const { file, content } of sources) {
       await ensureSafeFileParent(root, file.destination);
       const current = await readOptionalFile(root, file.destination);
-      if (!current) continue;
+      if (current === undefined) continue;
       if (current === content) {
         unchanged.push(file.destination);
         continue;

@@ -1,4 +1,4 @@
-import { appendFile, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -42,6 +42,16 @@ describe('project Agent installer', () => {
         args: ['node_modules/@zbp/sdd/dist/mcp-server.js'],
       },
     });
+  });
+
+  it('preserves an unmanaged shared Skill even if the file is empty', async () => {
+    const root = await createRoot();
+    const directory = join(root, '.agents/skills/team-sdd');
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, 'SKILL.md');
+    await writeFile(path, '');
+    await expect(createProjectAgentInstaller().sync({ root, agents: [] })).rejects.toMatchObject({ code: 'AGENT_FILE_CONFLICT' });
+    await expect(readFile(path, 'utf8')).resolves.toBe('');
   });
 
   it('is idempotent but rejects a user change to a formerly managed command', async () => {
@@ -121,8 +131,11 @@ describe('project Agent installer', () => {
     ] as const;
 
     for (const [name, references] of integrationSkills) {
-      expect(next).toContain(`(../${name}/SKILL.md)`);
+      expect(next).toContain('.agents/skills/team-sdd/SKILL.md');
+      const sharedGuide = await readFile(join(root, '.agents/skills/team-sdd/SKILL.md'), 'utf8');
+      expect(sharedGuide).toContain(`(../${name}/SKILL.md)`);
       const skill = await readFile(join(skills, name, 'SKILL.md'), 'utf8');
+      await expect(readFile(join(root, '.agents/skills', name, 'SKILL.md'), 'utf8')).resolves.toBe(skill);
       for (const reference of references) {
         expect(skill).toContain(`(references/${reference})`);
         const source = await readFile(join('plugins/team-sdd/skills', name, 'references', reference), 'utf8');

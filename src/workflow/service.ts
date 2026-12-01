@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { ArtifactStore, deliveryDirectory, sha256, type ArtifactKind } from '../artifacts/artifact-store.js';
 import { auditDelivery, auditRepository } from '../audit/repository-audit.js';
 import type { AuditFinding, AuditResult } from '../audit/types.js';
-import { defaultProjectConfig, readProjectConfig, writeProjectConfig, type ProjectConfig, type ProjectExecutionStrategy } from '../config/project-config.js';
+import { defaultProjectConfig, initializeProjectConfig, readProjectConfig, writeProjectConfig, type ProjectConfig, type ProjectExecutionStrategy } from '../config/project-config.js';
 import { DomainError } from '../domain/errors.js';
 import { transitionDelivery } from '../domain/transitions.js';
 import { designImpacts, parseDeliveryId, parseSpecId, type ApprovalArtifact, type DeliveryId, type DeliveryMetadata, type DeliveryType, type DesignDecision, type DesignImpact, type ExecutionMethod, type ExecutionDelegation, type SpecId, type SpecSummary, type WorkflowEvent } from '../domain/types.js';
@@ -222,7 +222,7 @@ function errorMessage(error: unknown): string {
 
   return {
     async init(): Promise<CommandResult> {
-      await writeProjectConfig(root, defaultProjectConfig);
+      await initializeProjectConfig(root);
       const inspection = await inspectGitHook(root);
       if (inspection.findings.some(({ code }) => code === 'GIT_REPOSITORY_REQUIRED')) return { ok: true };
       const gitFailure = inspection.findings.find(({ code }) => code === 'GIT_UNAVAILABLE');
@@ -477,13 +477,13 @@ function errorMessage(error: unknown): string {
     async doctor(input = {}): Promise<DoctorResult> {
       const findings: AuditFinding[] = [];
       const fixes: string[] = [];
-      const nodeMajor = Number.parseInt(nodeVersion.split('.')[0] ?? '0', 10);
-      if (nodeMajor < 20) {
+      const [nodeMajor = 0, nodeMinor = 0] = nodeVersion.split('.').map(Number);
+      if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 12)) {
         findings.push(diagnosticFinding(
           'NODE_VERSION_UNSUPPORTED',
-          `Team SDD requires Node.js 20 or newer; found ${nodeVersion}.`,
+          `Team SDD requires Node.js 22.12 or newer; found ${nodeVersion}.`,
           'node',
-          'Install Node.js 20 or newer and rerun Team SDD diagnostics.',
+          'Install Node.js 22.12 or newer and rerun Team SDD diagnostics.',
         ));
       }
 
@@ -520,8 +520,9 @@ function errorMessage(error: unknown): string {
       }
 
       let installedAgents: AgentSelection = [];
+      let sharedInstalled = false;
       try {
-        installedAgents = await installedAgentSelection(root);
+        ({ agents: installedAgents, shared: sharedInstalled } = await installedAgentSelection(root));
       } catch (error) {
         findings.push(diagnosticFinding(
           error instanceof DomainError ? error.code : 'AGENT_INSTALL_MANIFEST_INVALID',
@@ -539,26 +540,6 @@ function errorMessage(error: unknown): string {
             'Run npx @zbp/sdd init --agents <selection> --install.',
           ));
         }
-        try {
-          const inspections = await createProjectAgentInstaller().inspect({ root, agents: installedAgents });
-          for (const inspection of inspections) {
-            if (inspection.status !== 'present') {
-              findings.push(diagnosticFinding(
-                'AGENT_ADAPTER_MISSING',
-                `Team SDD Agent adapter is ${inspection.status}: ${inspection.path}`,
-                inspection.path,
-                'Run sdd agents sync --agents <selection>.',
-              ));
-            }
-          }
-        } catch (error) {
-          findings.push(diagnosticFinding(
-            error instanceof DomainError ? error.code : 'AGENT_ADAPTER_MISSING',
-            errorMessage(error),
-            '.sdd/runtime/agent-installations.json',
-            'Run sdd agents sync --agents <selection> after restoring safe project paths.',
-          ));
-        }
         if (installedAgents.some((agent) => agent === 'claude' || agent === 'codebuddy')) {
           try {
             const raw = await readFile(join(root, '.mcp.json'), 'utf8');
@@ -572,6 +553,29 @@ function errorMessage(error: unknown): string {
               'Run sdd agents sync --agents <selection>.',
             ));
           }
+        }
+      }
+
+      if (sharedInstalled || installedAgents.length > 0) {
+        try {
+          const inspections = await createProjectAgentInstaller().inspect({ root, agents: installedAgents });
+          for (const inspection of inspections) {
+            if (inspection.status !== 'present') {
+              findings.push(diagnosticFinding(
+                inspection.path.startsWith('.agents/skills/') ? 'SHARED_SKILL_UNAVAILABLE' : 'AGENT_ADAPTER_MISSING',
+                `Team SDD file is ${inspection.status}: ${inspection.path}`,
+                inspection.path,
+                inspection.path.startsWith('.agents/skills/') ? 'Run sdd agents sync; preserve any local edits before syncing.' : 'Run sdd agents sync --agents <selection>.',
+              ));
+            }
+          }
+        } catch (error) {
+          findings.push(diagnosticFinding(
+            error instanceof DomainError ? error.code : 'AGENT_ADAPTER_MISSING',
+            errorMessage(error),
+            '.sdd/runtime/agent-installations.json',
+            'Run sdd agents sync --agents <selection> after restoring safe project paths.',
+          ));
         }
       }
 
@@ -677,7 +681,7 @@ function errorMessage(error: unknown): string {
   };
 }
 
-async function installedAgentSelection(root: string): Promise<AgentSelection> {
+async function installedAgentSelection(root: string): Promise<{ agents: AgentSelection; shared: boolean }> {
   const manifestPath = join(root, '.sdd', 'runtime', 'agent-installations.json');
   try {
     const metadata = await lstat(manifestPath);
@@ -692,9 +696,9 @@ async function installedAgentSelection(root: string): Promise<AgentSelection> {
     for (const record of Object.values(parsed.files)) {
       if ((agentNames as readonly string[]).includes(record.agent as string)) selected.add(record.agent as AgentName);
     }
-    return agentNames.filter((agent) => selected.has(agent));
+    return { agents: agentNames.filter((agent) => selected.has(agent)), shared: Object.values(parsed.files).some((record) => record.agent === 'shared') };
   } catch (error: unknown) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { agents: [], shared: false };
     throw error;
   }
 }

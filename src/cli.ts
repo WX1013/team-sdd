@@ -97,11 +97,17 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     writeErr: (value) => { stderr += value; },
   });
 
-  async function synchronizeAgents(options: { agents: string; install?: boolean; registerCodex?: boolean }): Promise<void> {
-    const agents = parseAgentSelection(options.agents);
-    if (options.registerCodex && !agents.includes('codex')) {
+  type AgentSyncOptions = { agents?: string; install?: boolean; registerCodex?: boolean };
+
+  function agentSelection(options: AgentSyncOptions) {
+    const selected = options.agents === undefined ? [] : parseAgentSelection(options.agents);
+    if (options.registerCodex && !selected.includes('codex')) {
       throw new Error('--register-codex requires selecting codex');
     }
+    return selected;
+  }
+
+  async function synchronizeAgents(agents: ReturnType<typeof agentSelection>, options: AgentSyncOptions): Promise<void> {
     if (options.install) {
       await (dependencies.installCurrentPackage ?? installCurrentPackage)({
         root,
@@ -110,12 +116,14 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
       });
     }
     const result = await projectAgentInstaller.sync({ root, agents });
+    stdout += 'Shared Skills: .agents/skills/team-sdd/SKILL.md\n';
     if (result.installed.length > 0) stdout += `Agent files installed or updated:\n${result.installed.map((path) => `- ${path}`).join('\n')}\n`;
     if (result.unchanged.length > 0) stdout += `Agent files already current:\n${result.unchanged.map((path) => `- ${path}`).join('\n')}\n`;
     if (result.warnings.length > 0) stdout += `Agent installation warnings:\n${result.warnings.map((warning) => `- ${warning}`).join('\n')}\n`;
+    if (agents.length > 0) stdout += 'Project host adapters configured. Host loading has not been verified.\n';
     if (options.registerCodex) {
       await (dependencies.registerCodexProjectMarketplace ?? registerCodexProjectMarketplace)({ root });
-      stdout += 'Registered the project-local Codex plugin.\n';
+      stdout += 'Registered the project-local Codex plugin. Reopen the project to check that Codex loads it.\n';
     } else if (agents.includes('codex')) {
       stdout += 'Codex registration was not run. To register this project-local plugin, rerun with --register-codex.\n';
     }
@@ -125,24 +133,20 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     .option('--agents <agents>', 'install project Agent adapters: all|claude|codex|codebuddy')
     .option('--install', 'add this exact package as a project dev dependency')
     .option('--register-codex', 'register the project-local Codex marketplace')
-    .action(async (options: { agents?: string; install?: boolean; registerCodex?: boolean }) => {
-    await service.init();
-    stdout += 'Initialized Team SDD repository.\n';
-    if (options.agents) {
-      await synchronizeAgents({
-        agents: options.agents,
-        install: options.install,
-        registerCodex: options.registerCodex,
-      });
-    }
-  });
+    .action(async (options: AgentSyncOptions) => {
+      const selection = agentSelection(options);
+      await service.init();
+      stdout += 'Initialized Team SDD repository.\n';
+      await synchronizeAgents(selection, options);
+      if (selection.length === 0) stdout += 'No host adapter or MCP was configured by this command. Ask your Agent to read the shared Skill, or use the CLI directly.\n';
+    });
 
   const agents = program.command('agents');
   agents.command('sync')
-    .requiredOption('--agents <agents>')
+    .option('--agents <agents>', 'also refresh selected host adapters')
     .option('--register-codex')
-    .action(async (options: { agents: string; registerCodex?: boolean }) => {
-      await synchronizeAgents(options);
+    .action(async (options: AgentSyncOptions) => {
+      await synchronizeAgents(agentSelection(options), options);
     });
 
   program.command('new <deliveryId>')

@@ -26,7 +26,7 @@ describe('project configuration and repository enumeration', () => {
 
     await expect(readProjectConfig(root)).resolves.toEqual({
       version: 1,
-      execution: { method: 'superpowers', delegation: 'auto' },
+      execution: { method: 'native', delegation: 'auto' },
       checks: {
         test: ['npm', 'test'],
         typecheck: ['npm', 'run', 'typecheck'],

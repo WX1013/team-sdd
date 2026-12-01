@@ -5,7 +5,7 @@ import { independentReviewInstructions, independentReviewSection } from './revie
 export type NativeExecutionSkill = 'implementation-plan' | 'implementation' | 'verification';
 
 const nativePlanInstructions: readonly string[] = [
-  '读取已批准的 spec.md 与 design.md，编写 plan.md：每个可独立交付、独立验证的结果一个 `### Task`。',
+  '读取已批准的 spec.md，以及存在且适用的已批准 design.md，编写 plan.md：每个可独立交付、独立验证的结果一个 `### Task`。',
   '每个 Task 必须包含 `#### Test`、`#### Implementation`、`#### Verification` 三个子节，并在正文标注它覆盖的 `AC-<数字>`。',
   '只写实施步骤、测试意图与验证方式，不把完整实现代码提前写进计划。',
   '只规划 Spec `Scope` 覆盖的内容；依赖与约束沿用 spec.md，不新增范围。',
@@ -38,10 +38,10 @@ export function nativeExecutionInstructions(
 ): readonly string[] {
   const submitPlan = mcp
     ? '完成后调用 sdd_submit_artifact，提交 kind=plan 和当前 Spec ID。'
-    : '完成后运行 `sdd submit <Delivery ID> plan --spec <Spec ID>`。';
+    : '完成后运行 `npx sdd submit <Delivery ID> plan --spec <Spec ID>`。';
   const submitCheck = mcp
     ? '完成后调用 sdd_submit_artifact，提交 kind=check、当前 Spec ID 及 tests、build、staticChecks 证据。'
-    : '完成后运行 `sdd submit <Delivery ID> check --spec <Spec ID> --tests "<测试证据>" --build "<构建证据>" --static-check "<静态检查证据>"`，用实际结果替换占位项。';
+    : '完成后运行 `npx sdd submit <Delivery ID> check --spec <Spec ID> --tests "<测试证据>" --build "<构建证据>" --static-check "<静态检查证据>"`，用实际结果替换占位项。';
   switch (logicalSkill) {
     case 'implementation-plan':
       return [...nativePlanInstructions, submitPlan];
@@ -64,5 +64,5 @@ export const deliveryCheckInstructions = (mcp: boolean): readonly string[] => [
   '把本方完成、契约兼容证据和对端真实联调分别记录。对端不在批准范围时记为未验证或范围外；只有 AC 明确包含的真实联调才阻塞，Mock 不得冒充真实联调。',
   mcp
     ? '将交付检查写入 Delivery check.md，再调用 sdd_submit_artifact 提交 kind=check（不传 Spec ID），不手改状态或事件。'
-    : '将交付检查写入 Delivery check.md，再运行 `sdd submit <Delivery ID> check`（不传 --spec），不手改状态或事件。',
+    : '将交付检查写入 Delivery check.md，再运行 `npx sdd submit <Delivery ID> check`（不传 --spec），不手改状态或事件。',
 ];

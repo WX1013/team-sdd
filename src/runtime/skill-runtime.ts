@@ -46,11 +46,14 @@ export type ResolveSkillRuntimeInput = {
 };
 
 function routeInstructions(provider: SkillProvider, skills: readonly string[]): string[] {
-  return skills.map((skill) => `Invoke ${provider}:${skill}.`);
+  return skills.map((skill) => provider === 'team-sdd'
+    ? `Read .agents/skills/${skill}/SKILL.md (or the installed team-sdd:${skill} Skill).`
+    : `Read the installed ${provider}:${skill} Skill. If it is unavailable, report the missing Skill; do not silently replace the recorded execution method.`);
 }
 
 export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSkillRuntime {
   const logicalSkill = logicalSkillFor(input.activity);
+  const completed = input.activity === 'DONE';
   const method: ExecutionMethod = input.method ?? 'superpowers';
   const delegation: ExecutionDelegation = input.delegation ?? input.strategy ?? 'auto';
   const executionSource: ExecutionChoiceSource = input.executionSource ?? 'project';
@@ -75,7 +78,7 @@ export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSk
     : input.capabilities.mcp
       ? 'mcp'
       : 'prompt';
-  if (adapter === 'prompt') {
+  if (!completed && adapter === 'prompt') {
     const missing = (['shell', 'fileRead', 'fileWrite'] as const).filter((capability) => !input.capabilities[capability]);
     if (missing.length > 0) {
       blockers.push({
@@ -87,9 +90,9 @@ export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSk
     }
   }
 
-  const skills = method === 'native' ? [...route.skills] : effectiveRouteSkills(logicalSkill, route, execution);
+  const skills = completed ? [] : method === 'native' ? [...route.skills] : effectiveRouteSkills(logicalSkill, route, execution);
   const independentReviewRequired = input.specReview ?? requiresIndependentReview(input.activity);
-  const instructions = input.deliveryCheck ? deliveryCheckInstructions(input.capabilities.mcp) : nativeExecution
+  const instructions = completed ? ['Delivery is complete. No further action is required.'] : input.deliveryCheck ? deliveryCheckInstructions(input.capabilities.mcp) : nativeExecution
     ? nativeExecutionInstructions(logicalSkill, execution, input.capabilities.mcp)
     : [
         ...routeInstructions(route.provider, skills),
@@ -112,7 +115,7 @@ export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSk
     executionSource,
     implementationDispatch: execution === 'inline' ? 'none' : 'allowed',
     independentReviewRequired,
-    instructions: isNativeExecutionSkill(logicalSkill) && executionSource === 'project' && !input.deliveryCheck ? [...executionSelectionInstructions(input.capabilities.mcp), ...instructions] : instructions,
+    instructions: !completed && isNativeExecutionSkill(logicalSkill) && executionSource === 'project' && !input.deliveryCheck ? [...executionSelectionInstructions(input.capabilities.mcp), ...instructions] : instructions,
     blockers,
   };
 }

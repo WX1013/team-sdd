@@ -9,7 +9,7 @@ describe('Team SDD CI workflow', () => {
     const setupNode = steps.find((step) => step.uses === 'actions/setup-node@v4');
 
     expect(workflow.on).toEqual(['push', 'pull_request']);
-    expect(setupNode).toMatchObject({ with: { 'node-version': 20, cache: 'npm' } });
+    expect(setupNode).toMatchObject({ with: { 'node-version': 22, cache: 'npm' } });
     expect(steps.map((step) => step.run)).toEqual([undefined, undefined, 'npm ci', 'npm run build', 'npm run verify:ci']);
   });
 });

@@ -8,14 +8,12 @@
     "sdd": "dist/cli.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.12.0"
   },
   "files": [
     "dist",
     "templates",
-    "plugins/team-sdd/skills/technical-design",
-    "plugins/team-sdd/skills/zbp-aio-integration",
-    "plugins/team-sdd/skills/zbp-message-integration",
+    "plugins/team-sdd/skills",
     "README.md"
   ],
   "publishConfig": {

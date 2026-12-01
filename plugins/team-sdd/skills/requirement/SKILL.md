@@ -11,7 +11,7 @@ description: 将 Team SDD Delivery 的 PRD 转为可追溯需求基线。当 sdd
 
 ## 工作流
 
-1. 使用工作区绝对路径、`deliveryId` 与可用能力调用 `sdd_get_context`。只能写入 Context 返回的产物路径。
+1. 运行 `npx sdd agent context <Delivery ID> --json`，或在 MCP 已配置时调用 `sdd_get_context`。只能写入 Context 返回的产物路径。
 2. 阅读 PRD、原型、变更请求与仓库上下文。忠实记录来源，区分已确认事实与假设。
 3. 按下面的「需求把关」检查材料。检查结论写入既有章节，不新增 Core 模板之外的必需章节。
 4. 使用 Context 模板写入：`来源`、`需求理解`、`范围`、`业务规则`、`问题`、`答复`、`需求基线`。
@@ -19,7 +19,7 @@ description: 将 Team SDD Delivery 的 PRD 转为可追溯需求基线。当 sdd
 6. 仅当来源项没有可识别编号时，分配递增的 Team SDD 编号；需求使用 `REQ-<数字>`，业务规则使用 `BR-<数字>`，并同样记录为 `- 编号：<值>`。
 7. 对阻塞范围、规则、验收边界、权限、数据、兼容性或交付优先级的事实提出简洁问题。`问题` 中每项只标注 `状态：已解决` 或 `状态：未解决`，并在答复中记录确认结论。
 8. 存在 `状态：未解决` 时，不得臆造答案或冻结需求基线。所有阻塞事实确认后，基线应成为精确的实现契约。
-9. 仅在产物完成后调用 `sdd_submit_artifact`。若返回 Gate findings，先解决所列问题并更新产物，再次提交。不得编辑 Delivery 元数据或在没有明确授权时批准产物。产物中不得出现 `TBD` 或 `TODO`。
+9. 仅在产物完成后使用 `npx sdd submit <Delivery ID> requirement`（或 MCP `sdd_submit_artifact`）。若返回 Gate findings，先解决所列问题并更新产物，再次提交。不得编辑 Delivery 元数据或在没有明确授权时批准产物。产物中不得出现 `TBD` 或 `TODO`。
 
 ## 需求把关
 

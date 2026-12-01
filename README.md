@@ -1,18 +1,40 @@
 # Team SDD Core
 
-`@zbp/sdd` 是面向团队的受治理研发工作流：Agent 负责完成产物，Core 负责 Gate、审批、状态和事件审计。它可用于 Node、Java、Go、Python、.NET 等任意工程，并支持 Claude Code、CodeBuddy 与 Codex 的项目级使用。
+`@zbp/sdd` 是面向团队的受治理研发工作流：Agent 负责完成产物，Core 负责 Gate、审批、状态和事件审计。它可用于 Node、Java、Go、Python、.NET 等工程。能读取项目文件、运行终端命令的 Agent 可使用通用入口；Claude Code、CodeBuddy 与 Codex 还可以选装原生命令。
 
 本页面向业务项目使用者。维护、测试和 Nexus 发布请阅读 [MAINTAINERS.md](./MAINTAINERS.md)。
 
 ## 1. 首次安装
 
-需要 Node.js 20+，并能访问团队 Nexus。首次使用时，在个人 `~/.npmrc` 配置一次团队 Registry：
+需要 Node.js 22.12 或更高版本，并能访问团队 Nexus。首次使用时，在个人 `~/.npmrc` 配置一次团队 Registry：
 
 ```ini
 @zbp:registry=https://nexus.zyzbp.cn/repository/npm-group/
 ```
 
-在目标工程根目录选择一个正在使用的 Agent，执行对应命令。无论工程是 Java、Go、Python、.NET 还是 Node，都可以安装；没有 `package.json` 时会自动创建最小私有清单。
+### 通用安装（推荐）
+
+在目标项目根目录只运行一次，不必先选 Agent：
+
+```bash
+npx @zbp/sdd init --install
+```
+
+没有 `package.json` 时，会自动创建最小私有清单。命令会初始化 Core、安装本地 CLI，并把共享指引放到 `.agents/skills/`。入口是 `.agents/skills/team-sdd/SKILL.md`；还包含需求、设计、Spec 拆分，以及一站式和消息引擎接入资料。安装不会自动配置 MCP 或宿主插件，也不代表当前 Agent 已加载 Skill。
+
+打开项目后可以对 Agent 说：**“读取 `.agents/skills/team-sdd/SKILL.md`，按 Team SDD 为这份需求开始交付。”** 已有交付就说“继续 `DLV-001`，告诉我当前阶段、阻塞原因和可打开的产物”。不自动识别 `.agents/skills/` 的宿主，只要能读取该路径、访问项目并运行命令，也可以手动加载。更换 Agent 时使用同一个项目和 Delivery ID，无需重复建单或审批。
+
+不使用 Agent 时也能在终端查看状态和下一步：
+
+```bash
+npx sdd next DLV-001
+```
+
+默认推荐 `native`，不需要 Superpowers；仍须由开发者确认执行方式。独立审查门禁不变：当前宿主不支持独立审查时，可以先完成允许的步骤，再换到支持该能力的宿主继续同一交付。
+
+### 可选：配置宿主原生命令与 MCP
+
+首次安装也可直接选择以下宿主，结果会同时包含共享 Skill。已经通用安装的项目，改用 `npx sdd agents sync --agents <宿主>`；Codex 按需加 `--register-codex`。配置完成后重新打开项目，实际运行状态命令以确认宿主已加载。
 
 ### Claude Code
 
@@ -40,21 +62,23 @@ npx @zbp/sdd init --agents codex --install --register-codex
 
 ### 更新 Team SDD
 
-在项目根目录更新包，再同步当前使用的 Agent：
+在项目根目录更新包，再同步共享 Skill：
 
 ```bash
 npm install -D @zbp/sdd@latest
-
-npx sdd agents sync --agents claude
 ```
 
-将第二行替换为 `codebuddy`；Codex 则使用 `npx sdd agents sync --agents codex --register-codex`。完成后重新打开对应 Agent。
+```bash
+npx sdd agents sync
+```
+
+已装原生入口的项目，给同步命令加 `--agents claude`、`--agents codebuddy`、`--agents codex` 或 `--agents all`，同步后重新打开对应 Agent。同步不会重置已有项目配置、交付和审批。
 
 如果项目曾手动安装 `zbp-aio-integration` 或 `zbp-message-integration`，同步前先备份自定义内容，并与新版包内的 Skill 及引用文件比对。选择采用官方版本后，将同路径文件对齐到包内版本，再执行同步。安装器会登记内容一致的文件，遇到内容不同的未管理文件会停止同步，并提示 `Refusing to overwrite user-modified Agent file`。
 
 ## 2. 完成第一个 Delivery
 
-下面以 `DLV-001` 演示。三种入口共享同一个 Core；无论使用哪个 Agent，状态、审批和事件记录都一致。Agent 负责产物与提交，人只在需要审批时授权。
+下面以 `DLV-001` 演示。通用入口和三种原生入口共享同一个 Core；无论使用哪个 Agent，状态、审批和事件记录都一致。Agent 负责产物与提交，人只在需要审批时授权。
 
 ### CodeBuddy 桌面程序
 
@@ -118,7 +142,7 @@ claude
 
 共同节奏：创建 Delivery → `next` 完成当前产物 → 人工 `approve`（Requirement、Design、Spec）→ 再次 `next`。最后 `/sdd:status` 显示 `DONE`。如果 `next` 返回阻塞项，先修复该项。
 
-`npx sdd` 是备用入口，适合 CI、脚本或排障；日常协作优先使用对应 Agent 的短命令。
+`npx sdd` 是通用入口，适用于日常协作、CI、脚本和排障；装了宿主适配也可以使用对应的短命令。
 
 ## 3. Team SDD 工作流、治理与自定义
 
@@ -176,7 +200,7 @@ Requirement、Design 保持原流程。进入执行前，开发者为每个 Deli
 | 方法 method | superpowers / native | 使用 Superpowers 方法，或直接按 Core 提供的原生计划、实现、检查指令执行 |
 | 实现委派 delegation | inline / subagent / auto | 当前模型实现、要求子智能体实现，或按宿主能力选择；仅影响实现，不关闭独立审查 |
 
-项目默认值位于 `.sdd/config.yaml`；它们用于推荐，不能替代开发者为 Delivery 作出选择。Delivery 的已记录选择优先于之后的项目配置，并在本次交付中保持固定；相同选择重复提交不重复记事件。
+项目默认值位于 `.sdd/config.yaml`；新项目默认 `native / auto`，旧项目保持原配置。这些默认值用于推荐，不能替代开发者为 Delivery 作出选择。Delivery 的已记录选择优先于之后的项目配置，并在本次交付中保持固定；相同选择重复提交不重复记事件。
 
 ```bash
 npx sdd config set execution.method native

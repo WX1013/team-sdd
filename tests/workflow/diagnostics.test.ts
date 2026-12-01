@@ -108,7 +108,7 @@ exit 128
     await expect(createSddService({ root }).init()).resolves.toEqual({ ok: true });
     expect(process.env.LC_ALL).toBe('zh_CN.UTF-8');
     const config = await readFile(join(root, '.sdd/config.yaml'), 'utf8');
-    expect(config).toContain('method: superpowers');
+    expect(config).toContain('method: native');
     expect(config).toContain('delegation: auto');
     await expect(access(join(root, '.githooks/pre-commit'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
@@ -136,7 +136,7 @@ exit 128
 
     const expectedConfig = {
       version: 1,
-      execution: { method: 'superpowers', delegation: 'subagent' },
+      execution: { method: 'native', delegation: 'subagent' },
       checks: {
         test: ['npm', 'test'],
         typecheck: ['npm', 'run', 'typecheck'],
@@ -149,14 +149,14 @@ exit 128
     await expect(readFile(eventLog, 'utf8')).resolves.toBe(eventsBefore);
   });
 
-  it('reports a simulated Node.js version below 20', async () => {
+  it('reports a simulated Node.js version below 22.12', async () => {
     const root = await createRoot();
 
-    await expect(createSddService({ root, nodeVersion: '18.20.8' }).doctor()).resolves.toMatchObject({
+    await expect(createSddService({ root, nodeVersion: '22.11.0' }).doctor()).resolves.toMatchObject({
       ok: false,
       findings: expect.arrayContaining([expect.objectContaining({
         code: 'NODE_VERSION_UNSUPPORTED',
-        message: expect.stringContaining('18.20.8'),
+        message: expect.stringContaining('22.11.0'),
       })]),
     });
   });
