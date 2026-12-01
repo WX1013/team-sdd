@@ -51,7 +51,9 @@ describe('project Agent installer', () => {
     const guide = await readFile(join(shared, 'team-sdd/SKILL.md'), 'utf8');
     expect(guide).toContain('先澄清并定稿 → 审批当前版本 → 提交推进');
     expect(guide).toContain('`approvalsCurrent`');
-    expect(guide).toContain('[需求草案](sdd/deliveries/DLV-001/requirement.md)');
+    expect(guide).toContain('每个汇报的产物都始终显示可复制的项目相对路径');
+    expect(guide).toContain('[需求草案](sdd/deliveries/DLV-001/requirement.md) — `sdd/deliveries/DLV-001/requirement.md`');
+    expect(guide).toContain('文件未生成时，标注“预期路径”并展示相对路径，不加链接');
     for (const name of ['requirement', 'technical-design']) {
       const skill = await readFile(join(shared, name, 'SKILL.md'), 'utf8');
       expect(skill).toContain('先审批，再提交推进');
