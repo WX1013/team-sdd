@@ -78,71 +78,37 @@ npx sdd agents sync
 
 ## 2. 完成第一个 Delivery
 
-下面以 `DLV-001` 演示。通用入口和三种原生入口共享同一个 Core；无论使用哪个 Agent，状态、审批和事件记录都一致。Agent 负责产物与提交，人只在需要审批时授权。
+在你常用的 Agent 中打开**已安装 Team SDD 的项目根目录**，然后在聊天框里直接说你要做什么。**首次使用不用记斜杠命令，也不需要配置 MCP**；只要 Agent 能读写项目文件并运行终端命令，就可以通过共享 Skill 和本地 CLI 工作。如果宿主没有自动发现 Skill，在消息里明确让它读取 `.agents/skills/team-sdd/SKILL.md`。
 
-### CodeBuddy 桌面程序
+### 1. 用自然语言创建交付
 
-安装并打开 CodeBuddy 桌面程序，选择 **Open Folder** 打开已安装 Team SDD 的项目。在聊天框依次输入：
+下面以改造已有会员列表为例。把示例需求换成你的业务描述或 PRD 路径，Delivery 编号也可以换成你自己的：
 
-```text
-/sdd:new DLV-001 "会员中心 V1" APPLICATION_INIT
-/sdd:next DLV-001
-```
+> 请读取 `.agents/skills/team-sdd/SKILL.md`。为现有会员列表新增 CSV 导出，创建交付 `DLV-001`。只导出当前筛选条件下用户有权限查看的会员，包含姓名和状态两列。先写需求草案；有影响范围或验收的问题就先问我。告诉我当前阶段和需求文件的项目相对路径，先不要审批或提交推进。
 
-根据 `/sdd:next` 的指引完成 Requirement。随后由产品负责人在同一聊天中授权：
+Agent 会创建 `DLV-001`，并在需求阶段编写 `requirement.md`。如果导出范围、空结果行为或字段权限还不明确，先在聊天里回答，再看更新后的草案。回复里应能看到可复制的产物路径，例如 `sdd/deliveries/DLV-001/requirement.md`；链接点不了，也可以从项目根目录按路径打开。
 
-```text
-/sdd:approve DLV-001 requirement "产品负责人"
-/sdd:next DLV-001
-```
+### 2. 审批当前版本，再继续
 
-继续按每次 `/sdd:next DLV-001` 的指引完成 Design、Spec Pack、Plan、Code 与 Check；随时用 `/sdd:status DLV-001` 查看进度。
+由有权限的需求负责人查看定稿后，在聊天中明确授权，例如：
 
-### Codex 桌面程序
+> 我已核对 `DLV-001` 的当前需求版本，同意批准；请以「你的实际姓名」记录审批。如果还缺人工决定，请告诉我需要谁确认什么。
 
-安装并打开 Codex 桌面程序，选择项目文件夹并重新加载项目。在聊天框使用连字符形式：
+这是已有项目的功能变更，还需要有权作决定的人明确**是否需要技术设计**并给出理由。若该负责人确实判断不需要设计，可以这样说：
 
-```text
-/sdd-new DLV-001 "会员中心 V1" APPLICATION_INIT
-/sdd-next DLV-001
-```
+> 我确认 `DLV-001` 不需要单独做技术设计，因为只复用现有列表的筛选和权限规则，不改变接口契约或数据模型。请以「你的实际姓名」记录这个决定，并在确认需求审批仍有效后提交需求。
 
-完成 Requirement 后，由产品负责人在同一聊天中授权：
+**审批不等于提交，查看草案也不等于审批。** 以上理由只是示例，按实际情况判断；如果是新应用，技术设计不能跳过。
 
-```text
-/sdd-approve DLV-001 requirement "产品负责人"
-/sdd-next DLV-001
-```
+### 3. 继续同一个 Delivery
 
-之后按 `/sdd-next DLV-001` 的指引完成余下阶段，用 `/sdd-status DLV-001` 查看进度。Codex 不使用冒号形式。
+可以在同一会话继续，也可以让另一个 Agent 打开同一个项目后说：
 
-### Claude Code 命令行
+> 请继续已有交付 `DLV-001`。先查看当前阶段、已有审批和阻塞项；不要重新建单，也不要重复请求仍有效的审批。执行当前允许的下一步，并告诉我做了什么、产物路径和接下来需要谁处理什么。
 
-在终端进入项目根目录，启动 Claude Code：
+后续按门禁完成设计（如适用）、Spec 拆分、计划、实现和检查，再用状态确认是否到达 `DONE`。遇到需要人工审批、执行方式选择或独立审查的步骤，按 Agent 给出的说明处理，不跳过门禁。只想看进度时，可以说“只查看 `DLV-001` 的状态，不修改任何文件”。
 
-```bash
-claude
-```
-
-然后在 Claude Code 中使用冒号形式：
-
-```text
-/sdd:new DLV-001 "会员中心 V1" APPLICATION_INIT
-/sdd:next DLV-001
-```
-
-完成 Requirement 后，由产品负责人在同一会话中授权：
-
-```text
-/sdd:approve DLV-001 requirement "产品负责人"
-/sdd:next DLV-001
-```
-
-之后按 `/sdd:next DLV-001` 的指引完成余下阶段，用 `/sdd:status DLV-001` 查看进度。
-
-共同节奏：创建 Delivery → 用 `next` 找到当前产物 → 写完并请负责人查看文件 → 人工 `approve` 当前版本（Requirement、Design 或整组 Spec）→ 按 `next` 指引 `submit` 推进。**审批不会推进状态，不能先提交再补审批。** `FEATURE_CHANGE` 在提交需求前还要由人工确认是否需要技术设计。已有有效审批时不用重批；修改已批准产物后才需要重新批准。最后通过状态命令确认 `DONE`。若有阻塞，先说明需要谁确认什么，并始终给出已存在产物的可复制项目相对路径；工作区链接可以附上，但不能代替路径。
-
-`npx sdd` 是通用入口，适用于日常协作、CI、脚本和排障；装了宿主适配也可以使用对应的短命令。
+需要固定命令、写脚本或排障时，再看[命令参考](#命令参考)。
 
 ## 3. Team SDD 工作流、治理与自定义
 
@@ -165,7 +131,7 @@ Requirement → Technical Design（按类型/人工决定） → Spec Pack → P
 
 ### 命令参考
 
-日常使用时优先在 Agent 中输入以下命令：
+自然语言是推荐入口。已经安装宿主适配器时，也可以使用以下快捷命令：
 
 | 动作 | Claude Code / CodeBuddy | Codex | 用途 |
 |---|---|---|---|
@@ -208,7 +174,7 @@ npx sdd config set execution.delegation inline
 npx sdd execution select DLV-001 --method native --delegation inline --by "开发者"
 ```
 
-日常仍使用 `/sdd-next` 或 `/sdd:next`。Agent 在 PLAN 前说明推荐、取得开发者选择，再通过 `sdd_select_execution` 保存。旧配置键 `execution.strategy` 仍作为 delegation 的兼容别名读取和设置；写回采用 method/delegation。
+可以直接对 Agent 说“继续这个 Delivery”，也可以用已安装的 `/sdd-next` 或 `/sdd:next`。Agent 在 PLAN 前说明推荐、取得开发者选择，再通过 `npx sdd execution select` 或 MCP `sdd_select_execution` 保存。旧配置键 `execution.strategy` 仍作为 delegation 的兼容别名读取和设置；写回采用 method/delegation。
 
 ```yaml
 version: 1

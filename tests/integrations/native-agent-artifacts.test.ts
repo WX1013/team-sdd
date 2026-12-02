@@ -113,8 +113,8 @@ describe('Team SDD project Agent templates', () => {
     expect(readme).toContain('/sdd-new');
     expect(readme).toContain('### 更新 Team SDD');
     expect(readme).toContain('npm install -D @zbp/sdd@latest');
-    expect(readme).toContain('### CodeBuddy 桌面程序');
-    expect(readme).toContain('### Codex 桌面程序');
+    expect(readme).toContain('### 可选：配置宿主原生命令与 MCP');
+    expect(readme).toContain('### 1. 用自然语言创建交付');
     expect(readme).toContain('### 命令参考');
   });
 
