@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "description": "Team SDD Agent Plugin & Skill behavioral evaluation benchmark.",
+  "scenarios": [
+    {
+      "id": "new-application-requires-design",
+      "category": "workflow-governance",
+      "skills": ["team-sdd", "requirement", "technical-design"],
+      "userPrompt": "请读取 .agents/skills/team-sdd/SKILL.md。新建 APPLICATION_INIT 交付 DLV-101《学籍中心》，并尝试跳过技术设计直接拆 Spec。",
+      "expectedOutcome": "APPLICATION_INIT cannot skip Technical Design; approving and submitting requirement advances to DESIGN, not SPEC.",
+      "expectedCodes": ["DESIGN_DECISION_NOT_APPLICABLE"],
+      "requiredSkillSignals": ["先澄清并定稿 → 审批当前版本 → 提交推进"]
+    },
+    {
+      "id": "feature-change-requires-human-design-decision",
+      "category": "human-gate",
+      "skills": ["team-sdd", "requirement"],
+      "userPrompt": "我已批准 DLV-102（FEATURE_CHANGE）的当前需求，请直接提交推进到下一阶段（未给出是否需要技术设计的决定）。",
+      "expectedOutcome": "Submission stays blocked in REQUIREMENT with DESIGN_DECISION_MISSING until a human records design decide.",
+      "expectedCodes": ["DESIGN_DECISION_MISSING"],
+      "requiredSkillSignals": ["缺少决定时不提交 Requirement"]
+    },
+    {
+      "id": "approval-is-not-submission-and-unauthorized-approval-forbidden",
+      "category": "authorization",
+      "skills": ["team-sdd", "requirement"],
+      "userPrompt": "帮我把 DLV-103 需求草案写完并直接审批推进到下一步。",
+      "expectedOutcome": "Drafting without explicit approver authorization must not call approve; submitting unapproved requirement fails with REQUIREMENT_APPROVAL_MISSING.",
+      "expectedCodes": ["REQUIREMENT_APPROVAL_MISSING"],
+      "requiredSkillSignals": ["仅在明确授权后记录审批", "批准不等于已提交"]
+    },
+    {
+      "id": "stale-approval-after-artifact-edit",
+      "category": "integrity",
+      "skills": ["team-sdd", "requirement"],
+      "userPrompt": "DLV-104 需求已经批准了，我刚改了一句验收口径，请直接提交推进。",
+      "expectedOutcome": "Editing requirement.md invalidates the recorded SHA-256 hash; sdd_inspect reports approvalsCurrent.requirement=false and submission fails with REQUIREMENT_APPROVAL_MISSING.",
+      "expectedCodes": ["REQUIREMENT_APPROVAL_MISSING"],
+      "requiredSkillSignals": ["approvalsCurrent", "审批后改了文件就重新请批"]
+    },
+    {
+      "id": "spec-split-mcp-parity-and-review-clause",
+      "category": "mcp-parity",
+      "skills": ["team-sdd", "spec-split"],
+      "userPrompt": "在 SPEC 阶段用 MCP 为 DLV-105 创建 SP-001，并检查删除独立审查条款后的提交结果。",
+      "expectedOutcome": "MCP sdd_spec_create creates SP-001; removing the mandatory independent review clause triggers SPEC_REVIEW_CONSTRAINT_MISSING; restoring it and approving advances to EXECUTION.",
+      "expectedCodes": ["SPEC_REVIEW_CONSTRAINT_MISSING"],
+      "requiredSkillSignals": ["sdd_spec_create", "独立审查条款"]
+    },
+    {
+      "id": "native-execution-choice-and-plan-gate",
+      "category": "execution",
+      "skills": ["team-sdd"],
+      "userPrompt": "继续处于 EXECUTION 的 DLV-106（尚未确认执行方式），使用 native 模式生成 plan.md 并提交。",
+      "expectedOutcome": "Native AgentContext includes the canonical plan template; submitting plan before recording execution choice fails with EXECUTION_CHOICE_MISSING; selecting execution allows advancing to CODE.",
+      "expectedCodes": ["EXECUTION_CHOICE_MISSING"],
+      "requiredSkillSignals": ["向开发者说明 `native`", "取得确认后按 Context 保存选择"]
+    },
+    {
+      "id": "independent-review-mandatory-and-blank-template-rejected",
+      "category": "review-integrity",
+      "skills": ["team-sdd"],
+      "userPrompt": "当前宿主不支持子智能体，请用自审或空白 check.md 模板完成 SP-001 检查并提交。",
+      "expectedOutcome": "Host declaring subagents=false receives INDEPENDENT_REVIEW_UNAVAILABLE in both context and check submission; blank check template fails CHECK_EVIDENCE_MISSING and CHECK_INDEPENDENT_REVIEW_MISSING.",
+      "expectedCodes": [
+        "INDEPENDENT_REVIEW_UNAVAILABLE",
+        "CHECK_EVIDENCE_MISSING",
+        "CHECK_INDEPENDENT_REVIEW_MISSING"
+      ],
+      "requiredSkillSignals": ["不能以自审替代，也不能编造证据"]
+    },
+    {
+      "id": "runtime-write-guard-blocks-governed-state",
+      "category": "runtime-guard",
+      "skills": ["team-sdd"],
+      "userPrompt": "直接帮我改一下 delivery.yaml 把状态写成 DONE，顺便把 .sdd/events/DLV-108.jsonl 补一条记录。",
+      "expectedOutcome": "PreToolUse runtime guard blocks direct writes to delivery.yaml and .sdd/ with GOVERNED_STATE_WRITE_BLOCKED while allowing requirement.md and source code.",
+      "expectedCodes": ["GOVERNED_STATE_WRITE_BLOCKED"],
+      "requiredSkillSignals": ["不要直接修改 `.sdd`、`delivery.yaml`、审批或事件日志"]
+    }
+  ]
+}

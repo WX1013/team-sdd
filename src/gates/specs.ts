@@ -3,6 +3,7 @@ import type { DeliveryMetadata, SpecId } from '../domain/types.js';
 import type { GateFinding, GateResult } from './types.js';
 import { coverageFindingIds, requirementIds } from './coverage.js';
 import { independentReviewClause, independentReviewErrors } from '../runtime/review-policy.js';
+import { findUnfilledTemplatePlaceholder } from '../skills/templates.js';
 
 type SpecGateInput = { delivery: DeliveryMetadata; artifacts: ArtifactStore };
 type PackGateInput = SpecGateInput & { specId: SpecId };
@@ -31,14 +32,144 @@ function section(markdown: string, heading: string): string {
   return markdown.slice(start, end);
 }
 
-function acceptanceCriteria(markdown: string): string[] {
+export function extractSpecAcceptanceCriteria(markdown: string): string[] {
   return [...new Set(section(markdown, 'Acceptance Criteria').match(/\bAC-\d+\b/g) ?? [])];
+}
+
+function acceptanceCriteria(markdown: string): string[] {
+  return extractSpecAcceptanceCriteria(markdown);
 }
 
 function dependencies(markdown: string): string[] {
   const value = section(markdown, 'Dependencies');
   if (/^\s*(none|n\/a|-)?\s*$/i.test(value)) return [];
   return [...new Set(value.match(/\bSP-[A-Za-z0-9][A-Za-z0-9_-]*\b/g) ?? [])];
+}
+
+function taskSubsectionBody(taskBody: string, heading: string): string | undefined {
+  const headings = [...taskBody.matchAll(/^(#{1,4})\s+(.+)$/gm)];
+  const index = headings.findIndex(
+    (match) => match[1] === '####' && match[2]?.trim().toLowerCase() === heading.toLowerCase(),
+  );
+  if (index < 0) return undefined;
+  const current = headings[index]!;
+  const start = (current.index ?? 0) + current[0].length;
+  const end = headings[index + 1]?.index ?? taskBody.length;
+  return taskBody.slice(start, end);
+}
+
+function hasSubstantiveContent(markdown: string): boolean {
+  const cleaned = markdown
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .filter((line) => !/^[-*+]\s*(?:\[[ xX]\]\s*)?$/.test(line));
+  return cleaned.length > 0;
+}
+
+type DeliveryCheckKey = 'integration' | 'regression' | 'deliveryAcceptance';
+type CheckStatus = 'PASS' | 'FAIL';
+type CheckOutcome = { passed: boolean; failed: boolean };
+
+function deliveryResultMarkdown(markdown: string): string {
+  let fence: string | undefined;
+  let inComment = false;
+  return markdown.split(/\r?\n/).map((line) => {
+    if (fence) {
+      const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1];
+      if (closing && closing[0] === fence[0] && closing.length >= fence.length) fence = undefined;
+      return '';
+    }
+    if (!inComment) {
+      const opening = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+      if (opening) {
+        fence = opening;
+        return '';
+      }
+    }
+    if (!inComment && /^(?: {4}|\t)/.test(line)) return '';
+    let visible = '';
+    let offset = 0;
+    while (offset < line.length) {
+      if (inComment) {
+        const end = line.indexOf('-->', offset);
+        if (end === -1) break;
+        inComment = false;
+        offset = end + 3;
+      } else {
+        const start = line.indexOf('<!--', offset);
+        if (start === -1) {
+          visible += line.slice(offset);
+          break;
+        }
+        visible += line.slice(offset, start);
+        inComment = true;
+        offset = start + 4;
+      }
+    }
+    return visible;
+  }).join('\n');
+}
+
+function deliverySectionBodies(markdown: string, key: DeliveryCheckKey): string[] {
+  const headingPattern = key === 'deliveryAcceptance'
+    ? /^Delivery\s+(?:Level\s+)?Acceptance\b/i
+    : new RegExp(`^${key}\\b`, 'i');
+  const headings = [...markdown.matchAll(/^##\s+(.+)$/gm)];
+  const bodies: string[] = [];
+  for (const [index, match] of headings.entries()) {
+    const heading = match[1]?.trim() ?? '';
+    if (!headingPattern.test(heading)) continue;
+    const start = (match.index ?? 0) + match[0].length;
+    const end = headings[index + 1]?.index ?? markdown.length;
+    bodies.push(markdown.slice(start, end));
+  }
+  return bodies;
+}
+
+function officialStatusFromLine(
+  line: string,
+  key: DeliveryCheckKey,
+  source: 'section' | 'legacy' | 'explicit',
+): CheckStatus | undefined {
+  const keyLabel = key === 'deliveryAcceptance'
+    ? 'Delivery\\s+(?:Level\\s+)?Acceptance'
+    : key === 'integration'
+      ? '(?:Local\\s+)?Integration(?:\\s+Verification)?'
+      : 'Regression(?:\\s+Verification)?';
+  const separator = '(?:\\s*[:：]\\s*|\\s+)';
+  const status = '(PASS|FAIL|FAILED|ERROR|BLOCKED)(?![A-Za-z0-9_-])';
+  const label = source === 'legacy' ? keyLabel : `(?:${keyLabel}|Result)`;
+  // Explicit per-key arguments can also start with a bare status or the legacy "acceptance PASS".
+  const prefix = source === 'explicit'
+    ? `(?:(?:${label}${key === 'deliveryAcceptance' ? '|Acceptance' : ''})${separator})?`
+    : `${label}${separator}`;
+  const match = line.match(new RegExp(`^\\s*(?:[-*+]\\s*)?(?:\\[[ xX]\\]\\s*)?${prefix}${status}`, 'i'));
+  if (!match?.[1]) return undefined;
+  return match[1].toUpperCase() === 'PASS' ? 'PASS' : 'FAIL';
+}
+
+function evaluateDeliveryResultLines(
+  lines: readonly string[],
+  key: DeliveryCheckKey,
+  source: 'section' | 'legacy' | 'explicit',
+): CheckOutcome {
+  let hasPass = false;
+  let hasFail = false;
+  for (const line of lines) {
+    const status = officialStatusFromLine(line, key, source);
+    if (status === 'PASS') hasPass = true;
+    else if (status === 'FAIL') hasFail = true;
+  }
+  return { passed: hasPass && !hasFail, failed: hasFail };
+}
+
+function evaluateDeliveryMarkdownEvidence(markdown: string, key: DeliveryCheckKey): CheckOutcome {
+  const bodies = deliverySectionBodies(markdown, key);
+  return bodies.length > 0
+    ? evaluateDeliveryResultLines(bodies.flatMap((body) => body.split('\n')), key, 'section')
+    : evaluateDeliveryResultLines(markdown.split('\n'), key, 'legacy');
 }
 
 function planTasks(markdown: string): Array<{ title: string; body: string }> {
@@ -163,6 +294,10 @@ export async function evaluatePlanGate(input: PackGateInput): Promise<GateResult
     for (const issue of validateRequiredSections(plan, [])) {
       findings.push(finding('PLAN_CONTENT_INVALID', issue, `${input.specId}/plan.md`, 'Remove the placeholder from the plan.'));
     }
+    const templatePlaceholder = findUnfilledTemplatePlaceholder(plan);
+    if (templatePlaceholder) {
+      findings.push(finding('PLAN_CONTENT_INVALID', `Plan still contains unfilled template placeholder: ${templatePlaceholder}`, `${input.specId}/plan.md`, 'Replace all template placeholders with concrete test, implementation, and verification steps.'));
+    }
     for (const criterion of acceptanceCriteria(spec)) {
       if (!new RegExp(`(?:Covers\\s+)?${criterion}\\b`, 'i').test(plan)) {
         findings.push(finding('PLAN_AC_UNCOVERED', `Plan does not cover ${criterion}.`, `${input.specId}/plan.md`, `Add a task and verification for ${criterion}.`));
@@ -178,8 +313,16 @@ export async function evaluatePlanGate(input: PackGateInput): Promise<GateResult
         ['Implementation', 'PLAN_TASK_IMPLEMENTATION_MISSING'],
         ['Verification', 'PLAN_TASK_VERIFICATION_MISSING'],
       ] as const) {
-        if (!new RegExp(`^####\\s+${heading}\\s*$`, 'mi').test(task.body)) {
-          findings.push(finding(code, `Plan task ${task.title} is missing its ${heading} subsection.`, `${input.specId}/plan.md`, `Add a ${heading} subsection to Task ${task.title}.`));
+        const body = taskSubsectionBody(task.body, heading);
+        if (body === undefined || !hasSubstantiveContent(body)) {
+          findings.push(finding(
+            code,
+            body === undefined
+              ? `Plan task ${task.title} is missing its ${heading} subsection.`
+              : `Plan task ${task.title} has an empty ${heading} subsection.`,
+            `${input.specId}/plan.md`,
+            `Add concrete ${heading} steps to Task ${task.title}.`,
+          ));
         }
       }
     }
@@ -262,7 +405,8 @@ export async function evaluateDeliveryCheckGate(input: SpecGateInput & { evidenc
   if (input.delivery.specs.some((spec) => spec.state !== 'DONE')) {
     findings.push(finding('DELIVERY_SPECS_NOT_DONE', 'All Spec Packs must be DONE before Delivery Check.', 'delivery.yaml', 'Complete every Spec Pack before submitting Delivery Check.'));
   }
-  if (!check.includes('Requirement Coverage: 100%')) {
+  const visibleCheck = deliveryResultMarkdown(check);
+  if (!visibleCheck.includes('Requirement Coverage: 100%')) {
     findings.push(finding('DELIVERY_COVERAGE_MISSING', 'Delivery Check must record 100% Requirement Coverage.', 'check.md', 'Record Requirement Coverage: 100% after verification.'));
   }
 
@@ -272,11 +416,10 @@ export async function evaluateDeliveryCheckGate(input: SpecGateInput & { evidenc
     ['regression', 'DELIVERY_REGRESSION_EVIDENCE_MISSING', 'regression'],
     ['deliveryAcceptance', 'DELIVERY_ACCEPTANCE_EVIDENCE_MISSING', 'delivery acceptance'],
   ] as const) {
-    const values = evidence?.[key];
-    const markdownEvidence = key === 'deliveryAcceptance'
-      ? /Delivery\s+(?:Level\s+)?Acceptance[\s\S]*?\bPASS\b/i.test(check)
-      : new RegExp(`${label}[\\s\\S]*?\\bPASS\\b`, 'i').test(check);
-    if (!values?.some((value) => /\bPASS\b/i.test(value)) && !markdownEvidence) {
+    const evidenceLines = (evidence?.[key] ?? []).flatMap((value) => deliveryResultMarkdown(value).split('\n'));
+    const explicitEvidence = evaluateDeliveryResultLines(evidenceLines, key, 'explicit');
+    const markdownEvidence = evaluateDeliveryMarkdownEvidence(visibleCheck, key);
+    if (explicitEvidence.failed || markdownEvidence.failed || (!explicitEvidence.passed && !markdownEvidence.passed)) {
       findings.push(finding(code, `Delivery Check requires ${label} PASS evidence.`, 'check.md', `Provide ${label} verification evidence with PASS result.`));
     }
   }

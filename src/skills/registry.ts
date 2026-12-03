@@ -4,6 +4,8 @@ import { specSplitSkill } from './spec-split.js';
 import { technicalDesignSkill } from './technical-design.js';
 import type { SkillDefinition } from './types.js';
 
+export { renderArtifactTemplate, renderDeliveryCheckTemplate, renderPlanTemplate, renderSpecCheckTemplate, type ArtifactTemplateInput } from './templates.js';
+
 const registry: ReadonlyMap<SkillDefinition['logicalSkill'], SkillDefinition> = new Map([
   [requirementSkill.logicalSkill, requirementSkill],
   [technicalDesignSkill.logicalSkill, technicalDesignSkill],

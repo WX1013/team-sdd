@@ -2,13 +2,16 @@ import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { createAgentContextService } from '../workflow/agent-context-service.js';
 import { createSddService } from '../workflow/service.js';
+import { DomainError } from '../domain/errors.js';
 import { executionMethods, executionDelegations, designImpacts, parseDeliveryId, parseSpecId } from '../domain/types.js';
+import { renderArtifactTemplate } from '../skills/registry.js';
 import { toolError, type ToolResult } from './types.js';
 
 const rootSchema = z.string().refine(isAbsolute, 'root must be an absolute path');
 const deliveryIdSchema = z.string().regex(/^DLV-[A-Za-z0-9][A-Za-z0-9_-]*$/).transform(parseDeliveryId);
 const specIdSchema = z.string().regex(/^SP-[A-Za-z0-9][A-Za-z0-9_-]*$/).transform(parseSpecId);
 
+export const rootOnlyInputSchema = z.object({ root: rootSchema }).strict();
 export const statusInputSchema = z.object({ root: rootSchema, deliveryId: deliveryIdSchema }).strict();
 const capabilitiesSchema = z.object({
   skills: z.boolean().optional(), slashCommands: z.boolean().optional(), subagents: z.boolean().optional(), worktrees: z.boolean().optional(),
@@ -16,12 +19,25 @@ const capabilitiesSchema = z.object({
 }).strict();
 export const nextInputSchema = statusInputSchema.extend({ capabilities: capabilitiesSchema.optional() }).strict();
 export const verifyInputSchema = statusInputSchema;
+export const inspectInputSchema = statusInputSchema;
+export const doctorInputSchema = rootOnlyInputSchema;
+export const listInputSchema = rootOnlyInputSchema;
 export const approveInputSchema = statusInputSchema.extend({ artifact: z.enum(['requirement', 'design', 'spec']), approvedBy: z.string().min(1) }).strict();
 export const newInputSchema = z.object({
   root: rootSchema,
   id: deliveryIdSchema,
   title: z.string().min(1),
   type: z.enum(['APPLICATION_INIT', 'FEATURE_CHANGE']),
+}).strict();
+export const specCreateInputSchema = statusInputSchema.extend({
+  id: specIdSchema,
+  title: z.string().min(1),
+  dependencies: z.array(specIdSchema).optional(),
+  acceptanceCriteria: z.array(z.string().regex(/^AC-\d+$/)).optional(),
+}).strict();
+export const templateInputSchema = statusInputSchema.extend({
+  kind: z.enum(['requirement', 'design', 'spec', 'plan', 'check']),
+  specId: specIdSchema.optional(),
 }).strict();
 export const selectExecutionInputSchema = statusInputSchema.extend({
   method: z.enum(executionMethods), delegation: z.enum(executionDelegations), selectedBy: z.string().trim().min(1), reason: z.string().optional(),
@@ -52,6 +68,10 @@ function parse<T>(schema: z.ZodType<T>, input: unknown): T | ToolResult<never> {
 
 export function createToolHandlers() {
   return {
+    async sdd_list(input: unknown): Promise<ToolResult<unknown>> {
+      const parsed = parse(listInputSchema, input); if ('ok' in parsed) return parsed;
+      try { return { ok: true, data: await createSddService({ root: parsed.root }).listDeliveries() }; } catch (error) { return toolError(error); }
+    },
     async sdd_select_execution(input: unknown): Promise<ToolResult<unknown>> {
       const parsed = parse(selectExecutionInputSchema, input); if ('ok' in parsed) return parsed;
       try { const { root, ...request } = parsed; return { ok: true, data: await createSddService({ root }).selectExecution(request) }; } catch (error) { return toolError(error); }
@@ -59,6 +79,10 @@ export function createToolHandlers() {
     async sdd_new(input: unknown): Promise<ToolResult<unknown>> {
       const parsed = parse(newInputSchema, input); if ('ok' in parsed) return parsed;
       try { const { root, ...request } = parsed; return { ok: true, data: await createSddService({ root }).createDelivery(request) }; } catch (error) { return toolError(error); }
+    },
+    async sdd_spec_create(input: unknown): Promise<ToolResult<unknown>> {
+      const parsed = parse(specCreateInputSchema, input); if ('ok' in parsed) return parsed;
+      try { const { root, ...request } = parsed; return { ok: true, data: await createSddService({ root }).createSpecPack(request) }; } catch (error) { return toolError(error); }
     },
     async sdd_status(input: unknown): Promise<ToolResult<unknown>> {
       const parsed = parse(statusInputSchema, input); if ('ok' in parsed) return parsed;
@@ -73,6 +97,47 @@ export function createToolHandlers() {
       try {
         const data = await createSddService({ root: parsed.root }).verify({ deliveryId: parsed.deliveryId });
         return data.ok ? { ok: true, data } : { ok: false, findings: data.findings };
+      } catch (error) { return toolError(error); }
+    },
+    async sdd_inspect(input: unknown): Promise<ToolResult<unknown>> {
+      const parsed = parse(inspectInputSchema, input); if ('ok' in parsed) return parsed;
+      try { return { ok: true, data: await createSddService({ root: parsed.root }).inspect({ deliveryId: parsed.deliveryId }) }; } catch (error) { return toolError(error); }
+    },
+    async sdd_doctor(input: unknown): Promise<ToolResult<unknown>> {
+      const parsed = parse(doctorInputSchema, input); if ('ok' in parsed) return parsed;
+      try {
+        const data = await createSddService({ root: parsed.root }).doctor({ fix: false });
+        return data.ok ? { ok: true, data } : { ok: false, findings: data.findings };
+      } catch (error) { return toolError(error); }
+    },
+    async sdd_template(input: unknown): Promise<ToolResult<unknown>> {
+      const parsed = parse(templateInputSchema, input); if ('ok' in parsed) return parsed;
+      try {
+        const service = createSddService({ root: parsed.root });
+        const { delivery } = await service.getStatus({ deliveryId: parsed.deliveryId });
+        if ((parsed.kind === 'requirement' || parsed.kind === 'design') && parsed.specId) {
+          throw new DomainError('UNEXPECTED_SPEC_ID', `${parsed.kind} is a Delivery artifact and cannot have a Spec Pack ID`);
+        }
+        if ((parsed.kind === 'spec' || parsed.kind === 'plan') && !parsed.specId) {
+          throw new DomainError('SPEC_ID_REQUIRED', `${parsed.kind} template requires a Spec Pack ID`);
+        }
+        const spec = parsed.specId ? delivery.specs.find((candidate) => candidate.id === parsed.specId) : undefined;
+        if (parsed.specId && !spec) {
+          throw new DomainError('SPEC_NOT_FOUND', `Spec Pack not found: ${parsed.specId}`);
+        }
+        const [checks, specMarkdown] = (parsed.kind === 'plan' || (parsed.kind === 'check' && spec))
+          ? await Promise.all([
+              service.getConfig().then((cfg) => cfg.checks).catch((error: unknown) => {
+                if (error instanceof DomainError && error.code === 'INVALID_PROJECT_CONFIG' && error.message.includes('ENOENT')) {
+                  return undefined;
+                }
+                throw error;
+              }),
+              spec ? service.readArtifact({ deliveryId: parsed.deliveryId, specId: spec.id, kind: 'spec' }) : Promise.resolve(undefined),
+            ])
+          : [undefined, undefined];
+        const template = renderArtifactTemplate({ kind: parsed.kind, delivery, spec, specMarkdown, checks });
+        return { ok: true, data: { kind: parsed.kind, ...(parsed.specId ? { specId: parsed.specId } : {}), template } };
       } catch (error) { return toolError(error); }
     },
     async sdd_approve(input: unknown): Promise<ToolResult<unknown>> {

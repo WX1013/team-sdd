@@ -1,7 +1,7 @@
 ---
 name: team-sdd
 description: 通过项目级 Core MCP 服务操作 Team SDD Delivery。
-allowed-tools: Read, Write, Bash, mcp__team-sdd__sdd_new, mcp__team-sdd__sdd_status, mcp__team-sdd__sdd_next, mcp__team-sdd__sdd_verify, mcp__team-sdd__sdd_approve, mcp__team-sdd__sdd_submit_artifact, mcp__team-sdd__sdd_get_context
+allowed-tools: Read, Write, Bash, mcp__team-sdd__sdd_list, mcp__team-sdd__sdd_new, mcp__team-sdd__sdd_spec_create, mcp__team-sdd__sdd_status, mcp__team-sdd__sdd_next, mcp__team-sdd__sdd_verify, mcp__team-sdd__sdd_inspect, mcp__team-sdd__sdd_doctor, mcp__team-sdd__sdd_template, mcp__team-sdd__sdd_approve, mcp__team-sdd__sdd_submit_artifact, mcp__team-sdd__sdd_get_context, mcp__team-sdd__sdd_assess_design, mcp__team-sdd__sdd_decide_design, mcp__team-sdd__sdd_select_execution
 ---
 
 <!-- Team SDD managed: v1 -->

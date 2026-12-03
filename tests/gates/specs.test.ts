@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ArtifactStore, requirementPath, specDirectory } from '../../src/artifacts/artifact-store.js';
 import type { DeliveryMetadata } from '../../src/domain/types.js';
-import { evaluateCheckGate, evaluatePlanGate, evaluateSpecGate } from '../../src/gates/specs.js';
+import { evaluateCheckGate, evaluateDeliveryCheckGate, evaluatePlanGate, evaluateSpecGate } from '../../src/gates/specs.js';
+import { independentReviewClause } from '../../src/runtime/review-policy.js';
+import { renderArtifactTemplate } from '../../src/skills/registry.js';
 
 const roots: string[] = [];
 const requiredSpec = (dependencies: string, criteria = '- AC-001 Create record\n- AC-002 Validate record') => `# Spec\n\n## Goal\n\nDeliver capability\n\n## Requirement Sources\n\nRequirement Baseline\n\n## Scope\n\nIncluded\n\n## Out of Scope\n\nExcluded\n\n## Acceptance Criteria\n\n${criteria}\n\n## Dependencies\n\n${dependencies}\n\n## Constraints\n\nNone\n\n## Expected Impact\n\nLocal`;
@@ -123,5 +125,262 @@ describe('Spec Gates', () => {
       expect.objectContaining({ code: 'CHECK_REVIEW_NOT_CLEAN' }),
       expect.objectContaining({ code: 'CHECK_FRESH_EVIDENCE_MISSING' }),
     ]) });
+  });
+
+  it('only accepts official Delivery Check results in visible Markdown and explicit evidence', async () => {
+    const root = await createRoot();
+    const artifacts = new ArtifactStore(root);
+    const completed: DeliveryMetadata = { ...delivery, state: 'CHECK', specs: [] };
+    const path = artifacts.path({ deliveryId: completed.id, kind: 'check' });
+    await mkdir(join(path, '..'), { recursive: true });
+    const writeCheck = (integration: string) => writeFile(path, [
+      '# Delivery Check', 'Requirement Coverage: 100%', '',
+      '## Integration Verification', integration, '',
+      '## Regression Verification', 'Regression: PASS', '',
+      '## Delivery Level Acceptance', 'Delivery Level Acceptance: PASS',
+    ].join('\n'));
+    const input = { delivery: completed, artifacts };
+    const missingIntegration = {
+      ok: false,
+      findings: expect.arrayContaining([expect.objectContaining({ code: 'DELIVERY_INTEGRATION_EVIDENCE_MISSING' })]),
+    };
+
+    await writeCheck([
+      '```markdown', 'Integration: PASS', '```',
+      '~~~~text', '```', 'Integration: PASS', '~~~~',
+      '<!--', 'Integration: PASS', '-->',
+      '', '    Integration: PASS',
+      '', 'Integration: 未执行',
+    ].join('\n'));
+    await expect(evaluateDeliveryCheckGate(input)).resolves.toMatchObject(missingIntegration);
+    await expect(evaluateDeliveryCheckGate({
+      ...input, evidence: { integration: ['Mock PASS', 'Regression: PASS', '```\nIntegration: PASS\n```'] },
+    })).resolves.toMatchObject(missingIntegration);
+    await expect(evaluateDeliveryCheckGate({
+      ...input, evidence: { integration: ['Integration: PASS (Java ERROR responses match the contract)'] },
+    })).resolves.toEqual({ ok: true });
+
+    await writeCheck(['<!-- Integration: FAIL -->', 'Integration: PASS', '~~~text', 'Integration: FAIL', '~~~'].join('\n'));
+    await expect(evaluateDeliveryCheckGate({
+      ...input, evidence: { integration: ['The expected ERROR response was observed'] },
+    })).resolves.toEqual({ ok: true });
+    await expect(evaluateDeliveryCheckGate({
+      ...input, evidence: { integration: ['Result: FAIL', 'PASS'] },
+    })).resolves.toMatchObject(missingIntegration);
+  });
+
+  it('rejects an unfilled Plan template and accepts a Check template once placeholders are replaced with PASS values', async () => {
+    const root = await createRoot();
+    const specContent = requiredSpec('None').replace('## Constraints\n\nNone', `## Constraints\n\n${independentReviewClause}`);
+    await writeSpec(root, 'SP-001', specContent);
+    const artifacts = new ArtifactStore(root);
+    const approvedDelivery: DeliveryMetadata = {
+      ...delivery,
+      state: 'EXECUTION',
+      execution: { method: 'native', delegation: 'inline', selectedBy: 'dev', selectedAt: new Date().toISOString() },
+      specs: [{ id: 'SP-001', title: 'Records', state: 'READY', dependencies: [], acceptanceCriteria: [] }],
+      approvals: {},
+    };
+    approvedDelivery.approvals.spec = {
+      artifact: 'spec',
+      hash: await artifacts.hashSpecSet(approvedDelivery),
+      actorType: 'human',
+      approvedBy: 'lead',
+      approvedAt: new Date().toISOString(),
+    };
+
+    const blankPlan = renderArtifactTemplate({
+      kind: 'plan',
+      delivery: approvedDelivery,
+      spec: approvedDelivery.specs[0]!,
+      specMarkdown: specContent,
+    });
+    await writeFile(join(specDirectory(root, 'DLV-001', 'SP-001'), 'plan.md'), blankPlan);
+    await expect(evaluatePlanGate({ delivery: approvedDelivery, specId: 'SP-001', artifacts })).resolves.toMatchObject({
+      ok: false,
+      findings: expect.arrayContaining([expect.objectContaining({ code: 'PLAN_CONTENT_INVALID' })]),
+    });
+
+    const filledPlan = blankPlan.replaceAll(/\[\[SDD_TEMPLATE:[^\]]+\]\]/g, 'Verify Promise<void> and UI提示 <请说明原因> cleanly.');
+    await writeFile(join(specDirectory(root, 'DLV-001', 'SP-001'), 'plan.md'), filledPlan);
+    await expect(evaluatePlanGate({ delivery: approvedDelivery, specId: 'SP-001', artifacts })).resolves.toEqual({ ok: true });
+
+    // Deleting placeholder lines without writing real steps must still fail Plan Gate.
+    const strippedPlan = blankPlan.replaceAll(/- \[\[SDD_TEMPLATE:[^\]]+\]\]/g, '');
+    await writeFile(join(specDirectory(root, 'DLV-001', 'SP-001'), 'plan.md'), strippedPlan);
+    await expect(evaluatePlanGate({ delivery: approvedDelivery, specId: 'SP-001', artifacts })).resolves.toMatchObject({
+      ok: false,
+      findings: expect.arrayContaining([
+        expect.objectContaining({ code: 'PLAN_TASK_TEST_MISSING' }),
+        expect.objectContaining({ code: 'PLAN_TASK_IMPLEMENTATION_MISSING' }),
+        expect.objectContaining({ code: 'PLAN_TASK_VERIFICATION_MISSING' }),
+      ]),
+    });
+
+    // An empty Verification subsection followed by a higher-level ## Notes section must still fail Plan Gate.
+    const planWithTrailingSection = [
+      '# Plan',
+      '',
+      '### Task 1: Implement AC-1',
+      '',
+      'Covers AC-1',
+      '',
+      '#### Test',
+      '',
+      '- Write failing unit test for AC-1',
+      '',
+      '#### Implementation',
+      '',
+      '- Implement record endpoint',
+      '',
+      '#### Verification',
+      '',
+      '## Notes',
+      '',
+      '- Unrelated trailing notes outside Task 1',
+    ].join('\n');
+    await writeFile(join(specDirectory(root, 'DLV-001', 'SP-001'), 'plan.md'), planWithTrailingSection);
+    await expect(evaluatePlanGate({ delivery: approvedDelivery, specId: 'SP-001', artifacts })).resolves.toMatchObject({
+      ok: false,
+      findings: expect.arrayContaining([
+        expect.objectContaining({ code: 'PLAN_TASK_VERIFICATION_MISSING' }),
+      ]),
+    });
+
+    // Delivery Check must not treat a later section's PASS as Integration PASS.
+    const doneDelivery: DeliveryMetadata = {
+      ...approvedDelivery,
+      state: 'CHECK',
+      specs: [{ ...approvedDelivery.specs[0]!, state: 'DONE' }],
+    };
+    await writeFile(join(root, 'sdd/deliveries/DLV-001/check.md'), [
+      '# Delivery Check',
+      '',
+      'Requirement Coverage: 100%',
+      '',
+      '## Integration Verification',
+      '',
+      '- Mock: PASS',
+      '- Integration: FAIL',
+      '',
+      '## Regression Verification',
+      '',
+      '- Regression: PASS',
+      '',
+      '## Delivery Level Acceptance',
+      '',
+      '- Delivery Level Acceptance: PASS',
+    ].join('\n'));
+    await expect(evaluateDeliveryCheckGate({ delivery: doneDelivery, artifacts })).resolves.toMatchObject({
+      ok: false,
+      findings: expect.arrayContaining([
+        expect.objectContaining({ code: 'DELIVERY_INTEGRATION_EVIDENCE_MISSING' }),
+      ]),
+    });
+    // Explicit FAIL in check.md must not be overridden by partial PASS evidence either.
+    await expect(evaluateDeliveryCheckGate({
+      delivery: doneDelivery,
+      artifacts,
+      evidence: { integration: ['Mock PASS', 'Integration FAIL'] },
+    })).resolves.toMatchObject({
+      ok: false,
+      findings: expect.arrayContaining([
+        expect.objectContaining({ code: 'DELIVERY_INTEGRATION_EVIDENCE_MISSING' }),
+      ]),
+    });
+
+    // Remark lines with PASS (e.g. Mock PASS) do not count as official Integration PASS,
+    // while prose remarks mentioning "error" do not falsely fail an official Integration: PASS line.
+    await writeFile(join(root, 'sdd/deliveries/DLV-001/check.md'), [
+      '# Delivery Check',
+      '',
+      'Requirement Coverage: 100%',
+      '',
+      '## Integration Verification',
+      '',
+      '- 备注：仅本地 Mock PASS，真实联调尚未执行',
+      '',
+      '## Regression Verification',
+      '',
+      '- Regression: PASS',
+      '',
+      '## Delivery Level Acceptance',
+      '',
+      '- Delivery Level Acceptance: PASS',
+    ].join('\n'));
+    await expect(evaluateDeliveryCheckGate({ delivery: doneDelivery, artifacts })).resolves.toMatchObject({
+      ok: false,
+      findings: expect.arrayContaining([
+        expect.objectContaining({ code: 'DELIVERY_INTEGRATION_EVIDENCE_MISSING' }),
+      ]),
+    });
+
+    await writeFile(join(root, 'sdd/deliveries/DLV-001/check.md'), [
+      '# Delivery Check',
+      '',
+      'Requirement Coverage: 100%',
+      '',
+      '## Integration Verification',
+      '',
+      '- Local Integration: PASS',
+      '- Integration: FAIL（对端未联通）',
+      '',
+      '## Regression Verification',
+      '',
+      '- Regression: PASS',
+      '',
+      '## Delivery Level Acceptance',
+      '',
+      '- Delivery Level Acceptance: PASS',
+    ].join('\n'));
+    await expect(evaluateDeliveryCheckGate({ delivery: doneDelivery, artifacts })).resolves.toMatchObject({
+      ok: false,
+      findings: expect.arrayContaining([
+        expect.objectContaining({ code: 'DELIVERY_INTEGRATION_EVIDENCE_MISSING' }),
+      ]),
+    });
+
+    await writeFile(join(root, 'sdd/deliveries/DLV-001/check.md'), [
+      '# Delivery Check',
+      '',
+      'Requirement Coverage: 100%',
+      '',
+      '## Integration Verification',
+      '',
+      '- Integration: PASS（本地联调通过）',
+      '- 备注：已验证 404 error 和 failed login 异常路径',
+      '',
+      '## Regression Verification',
+      '',
+      '- Regression: PASS(all green)',
+      '',
+      '## Delivery Level Acceptance',
+      '',
+      '- Delivery Level Acceptance: PASS',
+    ].join('\n'));
+    await expect(evaluateDeliveryCheckGate({ delivery: doneDelivery, artifacts })).resolves.toEqual({ ok: true });
+
+    const blankCheck = renderArtifactTemplate({
+      kind: 'check',
+      delivery: approvedDelivery,
+      spec: approvedDelivery.specs[0]!,
+      specMarkdown: specContent,
+    });
+    const filledCheck = blankCheck
+      .replaceAll(/<运行 [^>\n]+>/g, 'PASS')
+      .replaceAll(/<核验完成后[^>\n]+>/g, 'PASS')
+      .replaceAll(/<审查后填写真实数量>/g, '0')
+      .replace('<真实审查者标识>', 'review-agent-1')
+      .replace('<所审查的提交、工作树快照或其他可定位版本>', 'commit abc123')
+      .replace('<本 Spec 的实现、需求和兼容性审查范围>', 'SP-001 full scope')
+      .replace('<真实宿主调用标识或可查询记录引用>', 'dispatch-001')
+      .replace('<审查完成后填写真实结论>', 'PASS')
+      .replace('<阻塞问题数>', '0')
+      .replace('<修复后的复审经过，或说明无阻塞修复>', 'No blocking fixes')
+      .replace('<最后一次实际执行的验证命令>', 'npm test')
+      .replace('<ISO-8601 执行时间>', '2026-12-02T16:00:00Z')
+      .replace('<运行完成后填写真实结论>', 'PASS');
+    await writeFile(join(specDirectory(root, 'DLV-001', 'SP-001'), 'check.md'), filledCheck);
+    await expect(evaluateCheckGate({ delivery: approvedDelivery, specId: 'SP-001', artifacts })).resolves.toEqual({ ok: true });
   });
 });

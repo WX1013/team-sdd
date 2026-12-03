@@ -199,6 +199,56 @@ exit 128
         }),
       ]),
     });
+
+    await rm(join(root, '.claude/settings.json'));
+    await expect(service.doctor()).resolves.toMatchObject({
+      findings: expect.arrayContaining([
+        expect.objectContaining({
+          code: 'CLAUDE_GUARD_HOOK_MISSING',
+          artifact: '.claude/settings.json',
+        }),
+      ]),
+    });
+  });
+
+  it('diagnoses non-Node check presets using their native project manifest instead of package.json', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.init();
+    await service.setCheckPreset({ preset: 'go' });
+
+    const missingGoMod = await service.doctor();
+    expect(missingGoMod.findings.some((f) => f.code === 'PACKAGE_MANIFEST_INVALID' || f.code === 'PACKAGE_COMMAND_MISSING')).toBe(false);
+    expect(missingGoMod.findings).toContainEqual(expect.objectContaining({
+      code: 'PROJECT_MANIFEST_MISSING',
+      artifact: 'go.mod',
+    }));
+
+    await writeFile(join(root, 'go.mod'), 'module example.com/demo\n\ngo 1.23\n');
+    const withGoMod = await service.doctor();
+    expect(withGoMod.findings.some((f) => f.code === 'PROJECT_MANIFEST_MISSING')).toBe(false);
+
+    // Gradle preset requires both build.gradle(.kts) AND executable gradlew wrapper.
+    await service.setCheckPreset({ preset: 'gradle' });
+    await writeFile(join(root, 'build.gradle.kts'), '// gradle\n');
+    const missingWrapper = await service.doctor();
+    expect(missingWrapper.findings).toContainEqual(expect.objectContaining({
+      code: 'PROJECT_WRAPPER_MISSING',
+      artifact: process.platform === 'win32' ? 'gradlew.bat' : 'gradlew',
+    }));
+
+    const wrapperPath = join(root, process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
+    await writeFile(wrapperPath, '#!/usr/bin/env sh\nexit 0\n', { mode: 0o644 });
+    if (process.platform !== 'win32') {
+      const nonExecutable = await service.doctor();
+      expect(nonExecutable.findings).toContainEqual(expect.objectContaining({
+        code: 'PROJECT_WRAPPER_MISSING',
+        artifact: 'gradlew',
+      }));
+      await chmod(wrapperPath, 0o755);
+    }
+    const withWrapper = await service.doctor();
+    expect(withWrapper.findings.some((f) => f.code === 'PROJECT_WRAPPER_MISSING')).toBe(false);
   });
 
   it('does not treat the documentation-only integrations directory as a required runtime adapter', async () => {

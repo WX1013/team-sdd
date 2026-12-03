@@ -3,7 +3,7 @@ import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { ArtifactStore } from '../artifacts/artifact-store.js';
-import { readProjectConfig, type ProjectConfig } from '../config/project-config.js';
+import { detectCheckPreset, readProjectConfig, resolveProjectCheckCommands, type ProjectConfig } from '../config/project-config.js';
 import { transitionDelivery, transitionSpec } from '../domain/transitions.js';
 import type {
   ApprovalArtifact,
@@ -352,7 +352,18 @@ function conciseCommandOutput(error: unknown): string {
 
 async function runCiChecks(root: string, config: ProjectConfig): Promise<AuditFinding[]> {
   const findings: AuditFinding[] = [];
-  for (const commandParts of [config.checks.test, config.checks.typecheck, config.checks.build]) {
+  const preset = detectCheckPreset(config.checks) ?? 'node';
+  const manifestByPreset: Record<string, string> = {
+    node: 'package.json',
+    maven: 'pom.xml',
+    gradle: 'build.gradle',
+    go: 'go.mod',
+    python: 'pyproject.toml',
+    dotnet: '*.csproj',
+  };
+  const manifestArtifact = manifestByPreset[preset] ?? 'package.json';
+  const checks = resolveProjectCheckCommands(config.checks);
+  for (const commandParts of [checks.test, checks.typecheck, checks.build]) {
     const [command, ...args] = commandParts;
     try {
       if (process.platform === 'win32') {
@@ -366,7 +377,7 @@ async function runCiChecks(root: string, config: ProjectConfig): Promise<AuditFi
       findings.push(finding(
         'CI_CHECK_FAILED',
         `CI check failed: ${rendered}\n${conciseCommandOutput(error)}`,
-        'package.json',
+        manifestArtifact,
         `Fix ${rendered} and rerun Team SDD CI verification.`,
       ));
       break;

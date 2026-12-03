@@ -4,13 +4,15 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command, Option } from 'commander';
-import type { ProjectExecutionStrategy } from './config/project-config.js';
+import { checkPresetNames, detectCheckPreset, type CheckPreset, type ProjectConfig, type ProjectExecutionStrategy } from './config/project-config.js';
+import { DomainError } from './domain/errors.js';
 import { executionMethods, executionDelegations, type ExecutionMethod, type ExecutionDelegation, designImpacts, parseDeliveryId, type DeliveryMetadata } from './domain/types.js';
 import { createAgentContextService } from './workflow/agent-context-service.js';
 import { planProgress } from './runtime/plan-progress.js';
-import { getSkillDefinition } from './skills/registry.js';
+import { renderArtifactTemplate } from './skills/registry.js';
 import { createSddService } from './workflow/service.js';
-import { createProjectAgentInstaller, installCurrentPackage, parseAgentSelection, registerCodexProjectMarketplace, type ProjectAgentInstaller } from './agents/index.js';
+import { createProjectAgentInstaller, installCurrentPackage, parseAgentSelection, parseSkillSelection, registerCodexProjectMarketplace, type ProjectAgentInstaller } from './agents/index.js';
+import { evaluateAgentHookPayload, isGovernedStatePath } from './integrations/agent-guard.js';
 import { packageManifest as currentPackageManifest } from './package-info.js';
 
 export type CliResult = { exitCode: number; stdout: string; stderr: string };
@@ -63,8 +65,9 @@ async function displayActivePlanProgress(root: string, delivery: DeliveryMetadat
   }
 }
 
-function displayConfig(config: { version: number; execution: { method: string; delegation: string } }): string {
-  return `version: ${config.version}\nexecution.method: ${config.execution.method}\nexecution.delegation: ${config.execution.delegation}`;
+function displayConfig(config: ProjectConfig): string {
+  const preset = detectCheckPreset(config.checks) ?? 'node';
+  return `version: ${config.version}\nexecution.method: ${config.execution.method}\nexecution.delegation: ${config.execution.delegation}\nchecks.preset: ${preset}`;
 }
 
 function parseExecutionStrategy(input: string): ProjectExecutionStrategy {
@@ -83,6 +86,15 @@ function writeJson(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
+async function readStdinText(): Promise<string> {
+  if (process.stdin.isTTY) return '';
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 export async function runCli(args: string[], root = process.cwd(), dependencies: CliDependencies = {}): Promise<CliResult> {
   let stdout = '';
   let stderr = '';
@@ -97,7 +109,7 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     writeErr: (value) => { stderr += value; },
   });
 
-  type AgentSyncOptions = { agents?: string; install?: boolean; registerCodex?: boolean };
+  type AgentSyncOptions = { agents?: string; skills?: string; install?: boolean; registerCodex?: boolean };
 
   function agentSelection(options: AgentSyncOptions) {
     const selected = options.agents === undefined ? [] : parseAgentSelection(options.agents);
@@ -107,7 +119,12 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     return selected;
   }
 
+  function skillSelection(options: AgentSyncOptions) {
+    return options.skills === undefined ? undefined : parseSkillSelection(options.skills);
+  }
+
   async function synchronizeAgents(agents: ReturnType<typeof agentSelection>, options: AgentSyncOptions): Promise<void> {
+    const domainSkills = skillSelection(options);
     if (options.install) {
       await (dependencies.installCurrentPackage ?? installCurrentPackage)({
         root,
@@ -115,7 +132,9 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
         version: packageManifest.version,
       });
     }
-    const result = await projectAgentInstaller.sync({ root, agents });
+    const result = await projectAgentInstaller.sync(
+      domainSkills === undefined ? { root, agents } : { root, agents, domainSkills },
+    );
     stdout += 'Shared Skills: .agents/skills/team-sdd/SKILL.md\n';
     if (result.installed.length > 0) stdout += `Agent files installed or updated:\n${result.installed.map((path) => `- ${path}`).join('\n')}\n`;
     if (result.unchanged.length > 0) stdout += `Agent files already current:\n${result.unchanged.map((path) => `- ${path}`).join('\n')}\n`;
@@ -130,11 +149,13 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
   }
 
   program.command('init')
-    .option('--agents <agents>', 'install project Agent adapters: all|claude|codex|codebuddy')
+    .option('--agents <agents>', 'install project Agent adapters: all|claude|codex|codebuddy|cursor')
+    .option('--skills <skills>', 'select optional domain Skills: all|core|none|zbp-aio-integration|zbp-message-integration')
     .option('--install', 'add this exact package as a project dev dependency')
     .option('--register-codex', 'register the project-local Codex marketplace')
     .action(async (options: AgentSyncOptions) => {
       const selection = agentSelection(options);
+      skillSelection(options);
       await service.init();
       stdout += 'Initialized Team SDD repository.\n';
       await synchronizeAgents(selection, options);
@@ -144,9 +165,24 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
   const agents = program.command('agents');
   agents.command('sync')
     .option('--agents <agents>', 'also refresh selected host adapters')
+    .option('--skills <skills>', 'select optional domain Skills: all|core|none|zbp-aio-integration|zbp-message-integration')
     .option('--register-codex')
     .action(async (options: AgentSyncOptions) => {
       await synchronizeAgents(agentSelection(options), options);
+    });
+  agents.command('remove')
+    .requiredOption('--agents <agents>', 'remove managed host adapters: all|claude|codex|codebuddy|cursor')
+    .action(async (options: { agents: string }) => {
+      const selected = parseAgentSelection(options.agents);
+      const result = await projectAgentInstaller.remove({ root, agents: selected });
+      if (result.removed.length > 0) stdout += `Agent files removed:\n${result.removed.map((path) => `- ${path}`).join('\n')}\n`;
+      else stdout += 'No managed Agent files to remove.\n';
+    });
+  agents.command('prune')
+    .action(async () => {
+      const result = await projectAgentInstaller.prune({ root });
+      if (result.removed.length > 0) stdout += `Stale managed Agent files pruned:\n${result.removed.map((path) => `- ${path}`).join('\n')}\n`;
+      else stdout += 'No stale managed Agent files found.\n';
     });
 
   program.command('new <deliveryId>')
@@ -156,6 +192,31 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
       await service.createDelivery({ id: deliveryId, title: options.title, type: options.type });
       stdout += `Created ${deliveryId}.\n`;
     });
+
+  program.command('list').option('--json').action(async (options: { json?: boolean }) => {
+    const result = await service.listDeliveries();
+    if (options.json) {
+      stdout += writeJson(result);
+      return;
+    }
+    if (result.deliveries.length === 0 && result.invalid.length === 0) {
+      stdout += 'No Deliveries found.\n';
+      return;
+    }
+    if (result.deliveries.length > 0) {
+      stdout += `${result.deliveries.map((item) => {
+        const detail = item.activeSpec
+          ? `${item.activeSpec.id} / ${displayState(item.activity)} · ${item.completedSpecCount}/${item.specCount} specs`
+          : item.specCount > 0
+            ? `${displayState(item.activity)} · ${item.completedSpecCount}/${item.specCount} specs`
+            : displayState(item.activity);
+        return `${item.id} · ${item.title} · ${item.type} · ${item.state} (${detail})`;
+      }).join('\n')}\n`;
+    }
+    if (result.invalid.length > 0) {
+      stdout += `Invalid Deliveries:\n${result.invalid.map((item) => `- ${item.id} [${item.code}] ${item.message}`).join('\n')}\n`;
+    }
+  });
 
   program.command('status <deliveryId>').option('--json').action(async (deliveryId, options: { json?: boolean }) => {
     const parsedDeliveryId = parseDeliveryId(deliveryId);
@@ -342,7 +403,8 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     let updated;
     if (setting === 'execution.strategy' || setting === 'execution.delegation') updated = await service.setExecutionStrategy({ strategy: parseExecutionStrategy(strategy) });
     else if (setting === 'execution.method' && (executionMethods as readonly string[]).includes(strategy)) updated = await service.setExecutionDefaults({ method: strategy as ExecutionMethod });
-    else throw new Error('Use execution.method (superpowers|native), execution.delegation (auto|inline|subagent), or the legacy execution.strategy alias');
+    else if (setting === 'checks.preset' && (checkPresetNames as readonly string[]).includes(strategy)) updated = await service.setCheckPreset({ preset: strategy as CheckPreset });
+    else throw new Error(`Use execution.method (superpowers|native), execution.delegation (auto|inline|subagent), checks.preset (${checkPresetNames.join('|')}), or the legacy execution.strategy alias`);
     stdout += options.json ? writeJson(updated) : `${displayConfig(updated)}\n`;
   });
 
@@ -456,26 +518,91 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
       stdout += options.json ? `${JSON.stringify(context, null, 2)}\n` : `${context.prompt}\n`;
     });
 
+  program.command('guard-hook')
+    .option('--path <filePath>', 'check a single target path directly')
+    .option('--payload <json>', 'evaluate a PreToolUse hook JSON payload')
+    .action(async (options: { path?: string; payload?: string }) => {
+      if (options.path) {
+        const check = isGovernedStatePath(root, options.path);
+        if (check.blocked) {
+          exitCode = 2;
+          stderr += `${displayFindings('Direct write to governed Team SDD state is blocked.', [{
+            code: 'GOVERNED_STATE_WRITE_BLOCKED',
+            message: `Blocked direct Agent write to governed Team SDD path ${check.relativePath ?? options.path}: ${check.reason}`,
+            nextStep: 'Use Team SDD Core CLI or MCP tools instead of editing governed files directly.',
+          }])}\n`;
+        }
+        return;
+      }
+
+      const raw = options.payload ?? await readStdinText();
+      if (!raw.trim()) return;
+      let payload: unknown;
+      try {
+        payload = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      const verdict = evaluateAgentHookPayload({ root, payload });
+      if (!verdict.allowed) {
+        exitCode = 2;
+        stderr += `${displayFindings('Direct write to governed Team SDD state is blocked.', [{
+          code: verdict.code,
+          message: verdict.message,
+          nextStep: verdict.nextStep,
+        }])}\n`;
+      }
+    });
+
   const template = program.command('template');
+  const projectChecksOrDefault = async () => service.getConfig().then((cfg) => cfg.checks).catch((error: unknown) => {
+    if (error instanceof DomainError && error.code === 'INVALID_PROJECT_CONFIG' && error.message.includes('ENOENT')) {
+      return undefined;
+    }
+    throw error;
+  });
   for (const kind of ['requirement', 'design'] as const) {
     template.command(`${kind} <deliveryId>`).action(async (deliveryId) => {
       const { delivery } = await service.getStatus({ deliveryId: parseDeliveryId(deliveryId) });
-      const logicalSkill = kind === 'requirement' ? 'requirement-analysis' : 'technical-design';
-      const definition = getSkillDefinition(logicalSkill);
-      if (!definition) throw new Error(`No template definition for ${kind}`);
-      stdout += definition.renderTemplate({ delivery });
+      stdout += renderArtifactTemplate({ kind, delivery });
     });
   }
-  template.command('spec <deliveryId>')
+  for (const kind of ['spec', 'plan'] as const) {
+    const label = kind === 'spec' ? 'Spec' : 'Plan';
+    template.command(`${kind} <deliveryId>`)
+      .option('--spec <specId>')
+      .action(async (deliveryId, options: { spec?: string }) => {
+        if (!options.spec) throw new Error(`${label} template requires --spec <specId>`);
+        const parsedDeliveryId = parseDeliveryId(deliveryId);
+        const { delivery } = await service.getStatus({ deliveryId: parsedDeliveryId });
+        const specSummary = delivery.specs.find((spec) => spec.id === options.spec);
+        if (!specSummary) throw new Error(`Spec Pack not found: ${options.spec}`);
+        const [checks, specMarkdown] = kind === 'plan'
+          ? await Promise.all([
+              projectChecksOrDefault(),
+              service.readArtifact({ deliveryId: parsedDeliveryId, specId: specSummary.id, kind: 'spec' }),
+            ])
+          : [undefined, undefined];
+        stdout += renderArtifactTemplate({ kind, delivery, spec: specSummary, specMarkdown, checks });
+      });
+  }
+  template.command('check <deliveryId>')
     .option('--spec <specId>')
-    .action(async (deliveryId, options) => {
-      if (!options.spec) throw new Error('Spec template requires --spec <specId>');
-      const { delivery } = await service.getStatus({ deliveryId: parseDeliveryId(deliveryId) });
-      const specSummary = delivery.specs.find((spec) => spec.id === options.spec);
-      if (!specSummary) throw new Error(`Spec Pack not found: ${options.spec}`);
-      const definition = getSkillDefinition('spec-split');
-      if (!definition) throw new Error('No template definition for spec');
-      stdout += definition.renderTemplate({ delivery, spec: specSummary });
+    .action(async (deliveryId, options: { spec?: string }) => {
+      const parsedDeliveryId = parseDeliveryId(deliveryId);
+      const { delivery } = await service.getStatus({ deliveryId: parsedDeliveryId });
+      let specSummary;
+      if (options.spec) {
+        specSummary = delivery.specs.find((spec) => spec.id === options.spec);
+        if (!specSummary) throw new Error(`Spec Pack not found: ${options.spec}`);
+      }
+      const [checks, specMarkdown] = specSummary
+        ? await Promise.all([
+            projectChecksOrDefault(),
+            service.readArtifact({ deliveryId: parsedDeliveryId, specId: specSummary.id, kind: 'spec' }),
+          ])
+        : [undefined, undefined];
+      stdout += renderArtifactTemplate({ kind: 'check', delivery, spec: specSummary, specMarkdown, checks });
     });
 
   try {

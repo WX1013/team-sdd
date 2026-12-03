@@ -1,0 +1,11 @@
+{
+  "name": "team-sdd",
+  "version": "0.2.0",
+  "description": "Governed Team SDD delivery workflow plugin with Core MCP server, Skills, and PreToolUse state write-guard.",
+  "author": {
+    "name": "Team SDD"
+  },
+  "skills": "./skills/",
+  "mcpServers": "./.claude-plugin/mcp.json",
+  "hooks": "./hooks/hooks.json"
+}

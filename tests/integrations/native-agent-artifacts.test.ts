@@ -52,13 +52,13 @@ describe('Team SDD project Agent templates', () => {
     },
   );
 
-  it('uses the built CLI for repository diagnostics without a Delivery argument', async () => {
+  it('prefers read-only MCP doctor with built CLI fallback without a Delivery argument', async () => {
     const command = await readFile(codeBuddyCommand('doctor'), 'utf8');
 
     expect(command).not.toContain('argument-hint:');
-    expect(command).toContain('allowed-tools: Bash(node node_modules/@zbp/sdd/dist/cli.js doctor --json)');
+    expect(command).toContain('allowed-tools: mcp__team-sdd__sdd_doctor, Bash(node node_modules/@zbp/sdd/dist/cli.js doctor --json)');
+    expect(command).toContain('mcp__team-sdd__sdd_doctor');
     expect(command).toContain('node node_modules/@zbp/sdd/dist/cli.js doctor --json');
-    expect(command).not.toContain('mcp__team-sdd__');
     expect(command).not.toContain('$1');
   });
 

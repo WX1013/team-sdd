@@ -10,13 +10,13 @@ import {
 } from './capabilities.js';
 import { logicalSkillFor, type LogicalSkill } from './logical-skills.js';
 import type { Activity } from './next-context.js';
-import { getSkillDefinition } from '../skills/registry.js';
+import { getSkillDefinition, renderArtifactTemplate } from '../skills/registry.js';
 import { defaultLogicalSkillRoutes, mergeLogicalSkillRoutes, type LogicalSkillRouteOverrides } from './skill-routes.js';
 import { resolveSkillRuntime, type ResolvedSkillRuntime } from './skill-runtime.js';
 import { resolveExecutionChoice, type ExecutionChoiceSource } from './execution-choice.js';
 import { requiresIndependentReview } from './review-policy.js';
 import type { ExecutionDelegation, ExecutionMethod } from '../domain/types.js';
-import type { ProjectExecutionStrategy } from '../config/project-config.js';
+import type { ProjectChecks, ProjectExecutionStrategy } from '../config/project-config.js';
 
 export type AgentContext = {
   activity: Activity;
@@ -50,16 +50,39 @@ export type BuildAgentContextInput = {
   delegation?: ExecutionDelegation;
   executionSource?: ExecutionChoiceSource;
   projectExecution?: { method: ExecutionMethod; delegation: ExecutionDelegation };
+  projectChecks?: ProjectChecks;
+  specMarkdown?: string;
   logicalSkillOverrides?: LogicalSkillRouteOverrides;
 };
 
-const constraints = [
-  'Do not modify delivery.yaml state directly.',
-  'Do not append workflow events directly.',
-  'Write only to canonical Team SDD Artifact paths.',
-  'After writing an Artifact, invoke sdd submit for the correct Artifact kind.',
-  'Self-review never replaces the mandatory independent Spec review recorded in check.md.',
-];
+function buildConstraints(mcpOnly: boolean): string[] {
+  return [
+    'Do not modify delivery.yaml state directly.',
+    'Do not append workflow events directly.',
+    'Write only to canonical Team SDD Artifact paths.',
+    mcpOnly
+      ? 'After writing an Artifact, invoke MCP sdd_submit_artifact for the correct Artifact kind.'
+      : 'After writing an Artifact, invoke sdd submit for the correct Artifact kind.',
+    'Self-review never replaces the mandatory independent Spec review recorded in check.md.',
+  ];
+}
+
+function renderMcpSubmission(input: {
+  kind: 'requirement' | 'design' | 'spec' | 'plan' | 'check';
+  deliveryId: string;
+  specId?: string;
+}): string {
+  if (input.kind === 'check' && input.specId) {
+    return `Call MCP tool sdd_submit_artifact with { root: "<project-root>", deliveryId: "${input.deliveryId}", kind: "check", specId: "${input.specId}", evidence: { tests: ["<测试证据>"], build: "<构建证据>", staticChecks: ["<静态检查证据>"] } }.`;
+  }
+  if (input.kind === 'check') {
+    return `Call MCP tool sdd_submit_artifact with { root: "<project-root>", deliveryId: "${input.deliveryId}", kind: "check", evidence: { integration: ["<结果：PASS 或 FAIL> <集成证据>"], regression: ["<结果：PASS 或 FAIL> <回归证据>"], deliveryAcceptance: ["<结果：PASS 或 FAIL> <交付验收证据>"] } }.`;
+  }
+  if (input.specId) {
+    return `Call MCP tool sdd_submit_artifact with { root: "<project-root>", deliveryId: "${input.deliveryId}", kind: "${input.kind}", specId: "${input.specId}" }.`;
+  }
+  return `Call MCP tool sdd_submit_artifact with { root: "<project-root>", deliveryId: "${input.deliveryId}", kind: "${input.kind}" }.`;
+}
 
 function lines(items: readonly string[]): string {
   return items.length === 0 ? 'None' : items.map((item) => `- ${item}`).join('\n');
@@ -102,6 +125,7 @@ export function buildAgentContext(input: BuildAgentContextInput): AgentContext {
     executionSource: choice.source,
     specReview: reviewRequired,
     deliveryCheck,
+    checks: input.projectChecks,
     capabilities,
   });
   const execution = skillRuntime.execution;
@@ -118,9 +142,30 @@ export function buildAgentContext(input: BuildAgentContextInput): AgentContext {
   const blockers = blockerFindings.map((blocker) => `${blocker.message} → ${blocker.nextStep}`);
   const definition = getSkillDefinition(logicalSkill);
   const spec = activeSpec ?? input.delivery.specs?.[0];
-  const skillSections = definition && (definition.artifactKind !== 'spec' || spec)
-    ? ['', '## Artifact Template', definition.renderTemplate({ delivery: input.delivery as DeliveryMetadata, spec }), '', '## Submission', definition.submissionCommand({ deliveryId: input.delivery.id, specId: spec?.id })]
-    : [];
+  const mcpOnly = capabilities.mcp && !capabilities.shell;
+  const activeConstraints = buildConstraints(mcpOnly);
+  let skillSections: string[] = [];
+  if (definition && (definition.artifactKind !== 'spec' || spec)) {
+    const submission = mcpOnly
+      ? renderMcpSubmission({ kind: definition.artifactKind, deliveryId: input.delivery.id, specId: spec?.id })
+      : `npx ${definition.submissionCommand({ deliveryId: input.delivery.id, specId: spec?.id })}`;
+    skillSections = ['', '## Artifact Template', definition.renderTemplate({ delivery: input.delivery as DeliveryMetadata, spec }), '', '## Submission', submission];
+  } else if (choice.method === 'native' && input.activity === 'PLAN' && activeSpec) {
+    const submission = mcpOnly
+      ? renderMcpSubmission({ kind: 'plan', deliveryId: input.delivery.id, specId: activeSpec.id })
+      : `npx sdd submit ${input.delivery.id} plan --spec ${activeSpec.id}`;
+    skillSections = ['', '## Artifact Template', renderArtifactTemplate({ kind: 'plan', delivery: input.delivery, spec: activeSpec, specMarkdown: input.specMarkdown, checks: input.projectChecks }), '', '## Submission', submission];
+  } else if (choice.method === 'native' && deliveryCheck) {
+    const submission = mcpOnly
+      ? renderMcpSubmission({ kind: 'check', deliveryId: input.delivery.id })
+      : `npx sdd submit ${input.delivery.id} check`;
+    skillSections = ['', '## Artifact Template', renderArtifactTemplate({ kind: 'check', delivery: input.delivery }), '', '## Submission', submission];
+  } else if (choice.method === 'native' && (input.activity === 'CODE' || input.activity === 'CHECK') && activeSpec) {
+    const submission = mcpOnly
+      ? renderMcpSubmission({ kind: 'check', deliveryId: input.delivery.id, specId: activeSpec.id })
+      : `npx sdd submit ${input.delivery.id} check --spec ${activeSpec.id} --tests "<测试证据>" --build "<构建证据>" --static-check "<静态检查证据>"`;
+    skillSections = ['', '## Artifact Template', renderArtifactTemplate({ kind: 'check', delivery: input.delivery, spec: activeSpec, specMarkdown: input.specMarkdown, checks: input.projectChecks }), '', '## Submission', submission];
+  }
   const prompt = [
     '## Team SDD Context',
     `Delivery: ${input.delivery.id} · ${input.delivery.title}`,
@@ -154,7 +199,7 @@ export function buildAgentContext(input: BuildAgentContextInput): AgentContext {
     lines(input.artifacts),
     '',
     '## Rules',
-    lines(constraints),
+    lines(activeConstraints),
     ...skillSections,
     '',
     '## Blockers',
@@ -178,7 +223,7 @@ export function buildAgentContext(input: BuildAgentContextInput): AgentContext {
     skillRuntime,
     artifacts: [...input.artifacts],
     blockers: blockerFindings,
-    constraints: [...constraints],
+    constraints: [...activeConstraints],
     capabilityGaps,
     prompt,
   };

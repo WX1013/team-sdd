@@ -22,6 +22,10 @@ export function createAgentContextService(service: SddService): AgentContextServ
           throw error;
         }),
       ]);
+      const activeSpec = delivery.specs.find((spec) => spec.state !== 'DONE');
+      const specMarkdown = activeSpec
+        ? await service.readArtifact({ deliveryId: delivery.id, specId: activeSpec.id, kind: 'spec' })
+        : undefined;
       return buildAgentContext({
         delivery,
         activity: next.activity,
@@ -29,6 +33,8 @@ export function createAgentContextService(service: SddService): AgentContextServ
         blockers: next.blockers,
         capabilities: input.capabilities,
         projectExecution: config.execution,
+        projectChecks: config.checks,
+        specMarkdown,
         logicalSkillOverrides: config.logicalSkills,
       });
     },

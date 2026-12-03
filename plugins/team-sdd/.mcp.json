@@ -2,7 +2,7 @@
   "mcpServers": {
     "team-sdd": {
       "command": "node",
-      "args": ["../../dist/mcp-server.js"],
+      "args": ["./bin/mcp-server.mjs"],
       "cwd": "."
     }
   }

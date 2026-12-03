@@ -23,7 +23,12 @@ function createDependencies(): { dependencies: CliDependencies; sync: ReturnType
   const register = vi.fn(async () => undefined);
   return {
     dependencies: {
-      projectAgentInstaller: { sync, inspect: vi.fn(async () => []) },
+      projectAgentInstaller: {
+        sync,
+        inspect: vi.fn(async () => []),
+        remove: vi.fn(async () => ({ removed: [], skipped: [] })),
+        prune: vi.fn(async () => ({ removed: [], skipped: [] })),
+      },
       installCurrentPackage: install,
       registerCodexProjectMarketplace: register,
       packageManifest: { name: '@zbp/sdd', version: '0.1.2' },
@@ -104,7 +109,12 @@ describe('Agent installation CLI', () => {
     const install = vi.fn(async () => undefined);
 
     const result = await runCli(['init', '--agents', 'claude', '--install'], root, {
-      projectAgentInstaller: { sync: vi.fn(async () => ({ installed: [], unchanged: [], warnings: [] })), inspect: vi.fn(async () => []) },
+      projectAgentInstaller: {
+        sync: vi.fn(async () => ({ installed: [], unchanged: [], warnings: [] })),
+        inspect: vi.fn(async () => []),
+        remove: vi.fn(async () => ({ removed: [], skipped: [] })),
+        prune: vi.fn(async () => ({ removed: [], skipped: [] })),
+      },
       installCurrentPackage: install,
     });
 
@@ -132,5 +142,36 @@ describe('Agent installation CLI', () => {
     expect(result.exitCode).toBe(0);
     expect(sync).toHaveBeenCalledWith({ root, agents: ['codebuddy'] });
     expect(install).not.toHaveBeenCalled();
+  });
+
+  it('installs core-only Skills through --skills core and keeps doctor clean for core-only projects', async () => {
+    const root = await createRoot();
+    const result = await runCli(['init', '--skills', 'core'], root);
+
+    expect(result.exitCode).toBe(0);
+    await expect(readFile(join(root, '.agents/skills/team-sdd/SKILL.md'), 'utf8')).resolves.toContain('Team SDD');
+    await expect(access(join(root, '.agents/skills/zbp-aio-integration/SKILL.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(access(join(root, '.agents/skills/zbp-message-integration/SKILL.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const doctor = await runCli(['doctor', '--json'], root);
+    const findings = JSON.parse(doctor.stdout).findings as Array<{ code: string; artifact: string }>;
+    expect(findings.some((finding) => finding.code === 'SHARED_SKILL_UNAVAILABLE')).toBe(false);
+  });
+
+  it('removes a host adapter via agents remove and cleans stale skills via agents prune', async () => {
+    const root = await createRoot();
+    await runCli(['init', '--agents', 'cursor'], root);
+    await expect(readFile(join(root, '.cursor/rules/team-sdd.mdc'), 'utf8')).resolves.toContain('Team SDD');
+
+    const removed = await runCli(['agents', 'remove', '--agents', 'cursor'], root);
+    expect(removed.exitCode).toBe(0);
+    expect(removed.stdout).toContain('.cursor/rules/team-sdd.mdc');
+    await expect(access(join(root, '.cursor/rules/team-sdd.mdc'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    await runCli(['agents', 'sync', '--skills', 'core'], root);
+    const pruned = await runCli(['agents', 'prune'], root);
+    expect(pruned.exitCode).toBe(0);
+    expect(pruned.stdout).toContain('.agents/skills/zbp-aio-integration/SKILL.md');
+    await expect(access(join(root, '.agents/skills/zbp-aio-integration/SKILL.md'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

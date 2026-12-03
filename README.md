@@ -20,7 +20,7 @@
 npx @zbp/sdd init --install
 ```
 
-没有 `package.json` 时，会自动创建最小私有清单。命令会初始化 Core、安装本地 CLI，并把共享指引放到 `.agents/skills/`。入口是 `.agents/skills/team-sdd/SKILL.md`；还包含需求、设计、Spec 拆分，以及一站式和消息引擎接入资料。安装不会自动配置 MCP 或宿主插件，也不代表当前 Agent 已加载 Skill。
+没有 `package.json` 时，会自动创建最小私有清单。命令会初始化 Core、安装本地 CLI，并把共享指引放到 `.agents/skills/`。入口是 `.agents/skills/team-sdd/SKILL.md`；默认同时包含需求、设计、Spec 拆分，以及一站式和消息引擎接入资料。不需要正元平台接入 Skill 时，可传 `--skills core`（或按需指定 `--skills zbp-aio-integration` / `zbp-message-integration`）。安装不会自动配置 MCP 或宿主插件，也不代表当前 Agent 已加载 Skill。
 
 打开项目后可以对 Agent 说：**“读取 `.agents/skills/team-sdd/SKILL.md`，按 Team SDD 为这份需求开始交付。”** 已有交付就说“继续 `DLV-001`，告诉我当前阶段、阻塞原因和可打开的产物”。不自动识别 `.agents/skills/` 的宿主，只要能读取该路径、访问项目并运行命令，也可以手动加载。更换 Agent 时使用同一个项目和 Delivery ID，无需重复建单或审批。
 
@@ -42,7 +42,7 @@ npx sdd next DLV-001
 npx @zbp/sdd init --agents claude --install
 ```
 
-重新打开项目后即可使用 `/sdd:new`、`/sdd:next` 等命令。
+重新打开项目后即可使用 `/sdd:new`、`/sdd:next` 等命令。安装器还会将运行时写保护 `PreToolUse` Hook 无损合并到 `.claude/settings.json`，实时拦截直接编辑 `.sdd/` 与 `delivery.yaml`。
 
 ### CodeBuddy
 
@@ -60,6 +60,14 @@ npx @zbp/sdd init --agents codex --install --register-codex
 
 重新打开项目后即可使用 `/sdd-new`、`/sdd-next` 等命令。Codex 使用连字符形式。
 
+### Cursor
+
+```bash
+npx @zbp/sdd init --agents cursor --install
+```
+
+安装器会写入 `.cursor/rules/team-sdd.mdc` 并将 `team-sdd` 无损合并到 `.cursor/mcp.json`。
+
 ### 更新 Team SDD
 
 在项目根目录更新包，再同步共享 Skill：
@@ -72,7 +80,7 @@ npm install -D @zbp/sdd@latest
 npx sdd agents sync
 ```
 
-已装原生入口的项目，给同步命令加 `--agents claude`、`--agents codebuddy`、`--agents codex` 或 `--agents all`，同步后重新打开对应 Agent。同步不会重置已有项目配置、交付和审批。
+已装原生入口的项目，给同步命令加 `--agents claude`、`--agents codebuddy`、`--agents codex`、`--agents cursor` 或 `--agents all`，同步后重新打开对应 Agent。同步不会重置已有项目配置、交付和审批。卸载单个宿主适配器可使用 `npx sdd agents remove --agents <宿主>`；切换 `--skills core` 后清理旧的受管领域 Skill 文件可使用 `npx sdd agents prune`（遇到用户修改过的文件会拒绝删除）。
 
 如果项目曾手动安装 `zbp-aio-integration` 或 `zbp-message-integration`，同步前先备份自定义内容，并与新版包内的 Skill 及引用文件比对。选择采用官方版本后，将同路径文件对齐到包内版本，再执行同步。安装器会登记内容一致的文件，遇到内容不同的未管理文件会停止同步，并提示 `Refusing to overwrite user-modified Agent file`。
 
@@ -125,9 +133,9 @@ Requirement → Technical Design（按类型/人工决定） → Spec Pack → P
 | Requirement | `requirement.md` | Source、Scope、无阻塞问题、Baseline、人工审批 | `template requirement`、`approve`、`submit` |
 | Technical Design | `design.md` | 必填设计章节、需求覆盖、人工审批 | `template design`、`approve`、`submit` |
 | Spec Pack | `specs/SP-*/spec.md` | 完整结构、依赖合法、需求覆盖、整体人工审批 | `spec create`、`template spec`、`approve`、`submit` |
-| Plan | `plan.md` | 每个 AC 有 Task 覆盖；每项有 Test、Implementation、Verification | `submit ... plan` |
+| Plan | `plan.md` | 每个 AC 有 Task 覆盖；每项有 Test、Implementation、Verification | `template plan`、`submit ... plan` |
 | Code | 项目代码与测试 | 按 `next` 给出的 Provider、Skill 和策略完成 | `next` |
-| Check | Spec/Delivery `check.md` | 测试、构建、静态检查、AC、审查与新鲜证据均通过 | `submit ... check` |
+| Check | Spec/Delivery `check.md` | 测试、构建、静态检查、AC、审查与新鲜证据均通过 | `template check`、`submit ... check` |
 
 ### 命令参考
 
@@ -144,11 +152,14 @@ Requirement → Technical Design（按类型/人工决定） → Spec Pack → P
 没有 Agent、在脚本中或需要排障时使用 CLI：
 
 ```bash
+npx sdd list
 npx sdd new DLV-001 --title "会员中心 V1" --type APPLICATION_INIT
 npx sdd status DLV-001
 npx sdd next DLV-001
 npx sdd inspect DLV-001
 npx sdd events DLV-001
+npx sdd template plan DLV-001 --spec SP-001
+npx sdd template check DLV-001 --spec SP-001
 npx sdd verify DLV-001
 npx sdd doctor
 ```
@@ -213,13 +224,15 @@ Core 不启动智能体，不提供强制 token/派发预算。总派发次数�
 
 历史 DONE 交付及其批准、事件不被重写，无新审查标记的历史已完成 Spec 审查情况为未知。仍在 SPEC/执行中的未完成 Spec 必须补上正文审查条款、取得当前批准、记录执行选择并完成独立审查。新通过的报告 hash 会持续接受审计，删除或修改已接受报告将被报告为过期。
 
+Delivery Check 的正式结果写在对应章节，例如 `Integration: PASS`、`Regression: PASS`、`Delivery Level Acceptance: PASS`，证据说明另写。用 CLI 或 MCP 单独提交某一项证据时，该项也须以结果开头，例如 `PASS: 12 项集成测试通过` 或 `Integration: PASS (12 项通过)`；备注或代码示例中的 `PASS` 不算结果，任一来源的正式失败不能被另一来源覆盖。
+
 ### Logical Skills 与固定检查
 
 默认 Requirement/Design/Spec Split 继续使用 Team SDD。Superpowers 方法使用 writing-plans、TDD；inline 实现将 subagent-driven-development 替换为 executing-plans。统一衔接规则要求按整个 Spec 集中审查，不启动逐微任务重复审查。native 方法直接提供原生指令，不依赖未安装的 native-* Skill。
 
 `logical_skills` 仍只允许指定 Provider/Skill 组合内的子集，implementation 另允许 PRD 已定义的 executing-plans。移除某个 Superpowers 审查 Skill 不会移除固定的独立审查要求。
 
-`checks` 仍固定为 `npm test`、`npm run typecheck`、`npm run build`，不开放任意 Shell 命令。非 Node 项目需在这些 npm scripts 中接入项目实际检查。
+`checks` 支持受控的多语言预设白名单，禁止开放任意 Shell 命令：默认 `node`（`npm test`、`npm run typecheck`、`npm run build`），也支持通过 `npx sdd config set checks.preset <node|maven|gradle|go|python|dotnet>` 切换为 Maven、Gradle、Go、Python 或 .NET 固定检查预设；`doctor` 与 CI 会自动校验对应语言的项目清单。
 
 ### 团队诊断、Git Hook 与 CI
 

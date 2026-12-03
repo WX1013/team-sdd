@@ -6,16 +6,82 @@ import { DomainError } from '../domain/errors.js';
 import { executionDelegations, executionMethods, type ExecutionDelegation, type ExecutionMethod } from '../domain/types.js';
 import { defaultLogicalSkillRoutes, selectableLogicalSkillSkills, skillProviders, type LogicalSkillRouteOverrides } from '../runtime/skill-routes.js';
 
+export const checkPresetNames = ['node', 'maven', 'gradle', 'go', 'python', 'dotnet'] as const;
+export type CheckPreset = (typeof checkPresetNames)[number];
+
+export type ProjectChecks = {
+  test: readonly [string, ...string[]];
+  typecheck: readonly [string, ...string[]];
+  build: readonly [string, ...string[]];
+};
+
+export const checkPresets: Record<CheckPreset, ProjectChecks> = {
+  node: {
+    test: ['npm', 'test'],
+    typecheck: ['npm', 'run', 'typecheck'],
+    build: ['npm', 'run', 'build'],
+  },
+  maven: {
+    test: ['mvn', 'test'],
+    typecheck: ['mvn', 'test-compile'],
+    build: ['mvn', 'package', '-DskipTests'],
+  },
+  gradle: {
+    test: ['./gradlew', 'test'],
+    typecheck: ['./gradlew', 'compileJava', 'compileTestJava'],
+    build: ['./gradlew', 'build', '-x', 'test'],
+  },
+  go: {
+    test: ['go', 'test', './...'],
+    typecheck: ['go', 'vet', './...'],
+    build: ['go', 'build', './...'],
+  },
+  python: {
+    test: ['pytest'],
+    typecheck: ['mypy', '.'],
+    build: ['python3', '-m', 'compileall', '.'],
+  },
+  dotnet: {
+    test: ['dotnet', 'test'],
+    typecheck: ['dotnet', 'build', '--no-restore'],
+    build: ['dotnet', 'build'],
+  },
+};
+
+function tupleEquals(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+export function detectCheckPreset(checks: ProjectChecks): CheckPreset | undefined {
+  return checkPresetNames.find((preset) => {
+    const candidate = checkPresets[preset];
+    return tupleEquals(checks.test, candidate.test)
+      && tupleEquals(checks.typecheck, candidate.typecheck)
+      && tupleEquals(checks.build, candidate.build);
+  });
+}
+
+export function gradleWrapperFile(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? 'gradlew.bat' : 'gradlew';
+}
+
+// The persisted preset is platform-neutral; resolve its executable at the point of use.
+export function resolveProjectCheckCommands(checks: ProjectChecks, platform: NodeJS.Platform = process.platform): ProjectChecks {
+  if (platform !== 'win32' || detectCheckPreset(checks) !== 'gradle') return checks;
+  const wrapper = `.\\${gradleWrapperFile(platform)}`;
+  return {
+    test: [wrapper, ...checks.test.slice(1)],
+    typecheck: [wrapper, ...checks.typecheck.slice(1)],
+    build: [wrapper, ...checks.build.slice(1)],
+  };
+}
+
 export type ProjectExecutionStrategy = ExecutionDelegation;
 export type ProjectConfig = {
   version: 1;
   execution: { method: ExecutionMethod; delegation: ExecutionDelegation };
   logicalSkills?: LogicalSkillRouteOverrides;
-  checks: {
-    test: readonly ['npm', 'test'];
-    typecheck: readonly ['npm', 'run', 'typecheck'];
-    build: readonly ['npm', 'run', 'build'];
-  };
+  checks: ProjectChecks;
 };
 
 const logicalSkillRouteSchema = z.preprocess((raw) => {
@@ -71,15 +137,26 @@ const executionSchema = z.preprocess((raw) => {
   delegation: z.enum(executionDelegations).default('auto'),
 }).strict());
 
+const nonEmptyCommandSchema = z.tuple([z.string().min(1)]).rest(z.string().min(1));
+
+const checksSchema = z.object({
+  test: nonEmptyCommandSchema,
+  typecheck: nonEmptyCommandSchema,
+  build: nonEmptyCommandSchema,
+}).strict().superRefine((checks, context) => {
+  if (!detectCheckPreset(checks)) {
+    context.addIssue({
+      code: 'custom',
+      message: `Checks must match an allowlisted Team SDD preset (${checkPresetNames.join(', ')})`,
+    });
+  }
+});
+
 const rawProjectConfigSchema = z.object({
   version: z.literal(1),
   execution: executionSchema,
   logicalSkills: logicalSkillsSchema.optional(),
-  checks: z.object({
-    test: z.tuple([z.literal('npm'), z.literal('test')]),
-    typecheck: z.tuple([z.literal('npm'), z.literal('run'), z.literal('typecheck')]),
-    build: z.tuple([z.literal('npm'), z.literal('run'), z.literal('build')]),
-  }).strict(),
+  checks: checksSchema,
 }).strict();
 
 const projectConfigSchema = z.preprocess((raw) => {

@@ -2,18 +2,44 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { packageVersion } from '../package-info.js';
 import {
-  selectExecutionInputSchema,
   approveInputSchema,
   assessDesignInputSchema,
   contextInputSchema,
-  decideDesignInputSchema,
   createToolHandlers,
+  decideDesignInputSchema,
+  doctorInputSchema,
+  inspectInputSchema,
+  listInputSchema,
   newInputSchema,
   nextInputSchema,
+  selectExecutionInputSchema,
+  specCreateInputSchema,
   statusInputSchema,
   submitInputSchema,
+  templateInputSchema,
   verifyInputSchema,
 } from './tools.js';
+
+const readOnlyAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
+
+const idempotentMutationAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
+
+const mutationAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+} as const;
 
 function jsonResult(value: unknown) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
@@ -23,55 +49,95 @@ export function createMcpServer(): McpServer {
   const server = new McpServer({ name: 'team-sdd', version: packageVersion });
   const tools = createToolHandlers();
 
+  server.registerTool('sdd_list', {
+    title: 'List Team SDD deliveries',
+    description: 'List all Team SDD Deliveries and their current states in the explicit repository root.',
+    inputSchema: listInputSchema,
+    annotations: readOnlyAnnotations,
+  }, async (input) => jsonResult(await tools.sdd_list(input)));
   server.registerTool('sdd_select_execution', {
     title: 'Select Delivery execution',
     description: 'Record a developer-authorized execution method and implementation delegation once per Delivery; independent Spec review remains mandatory.',
     inputSchema: selectExecutionInputSchema,
+    annotations: idempotentMutationAnnotations,
   }, async (input) => jsonResult(await tools.sdd_select_execution(input)));
   server.registerTool('sdd_new', {
     title: 'Create Team SDD delivery',
     description: 'Create a new Team SDD Delivery in the explicit repository root.',
     inputSchema: newInputSchema,
+    annotations: mutationAnnotations,
   }, async (input) => jsonResult(await tools.sdd_new(input)));
+  server.registerTool('sdd_spec_create', {
+    title: 'Create Team SDD Spec Pack',
+    description: 'Create a Spec Pack and its canonical spec.md template for a Delivery in SPEC state.',
+    inputSchema: specCreateInputSchema,
+    annotations: mutationAnnotations,
+  }, async (input) => jsonResult(await tools.sdd_spec_create(input)));
   server.registerTool('sdd_status', {
     title: 'Get Team SDD status',
     description: 'Read current Delivery status from the explicit repository root.',
     inputSchema: statusInputSchema,
+    annotations: readOnlyAnnotations,
   }, async (input) => jsonResult(await tools.sdd_status(input)));
   server.registerTool('sdd_next', {
     title: 'Get next Team SDD activity',
     description: 'Read the next Engine-directed activity and its blockers.',
     inputSchema: nextInputSchema,
+    annotations: readOnlyAnnotations,
   }, async (input) => jsonResult(await tools.sdd_next(input)));
   server.registerTool('sdd_verify', {
     title: 'Verify Team SDD Gate',
     description: 'Evaluate the current Gate without mutating workflow state.',
     inputSchema: verifyInputSchema,
+    annotations: readOnlyAnnotations,
   }, async (input) => jsonResult(await tools.sdd_verify(input)));
+  server.registerTool('sdd_inspect', {
+    title: 'Inspect Team SDD delivery',
+    description: 'Inspect Delivery metadata, active Spec Pack, approval validity (approvalsCurrent), and next context without mutating state.',
+    inputSchema: inspectInputSchema,
+    annotations: readOnlyAnnotations,
+  }, async (input) => jsonResult(await tools.sdd_inspect(input)));
+  server.registerTool('sdd_doctor', {
+    title: 'Diagnose Team SDD repository',
+    description: 'Run read-only Team SDD repository, Agent adapter, and Git Hook diagnostics without applying fixes.',
+    inputSchema: doctorInputSchema,
+    annotations: readOnlyAnnotations,
+  }, async (input) => jsonResult(await tools.sdd_doctor(input)));
+  server.registerTool('sdd_template', {
+    title: 'Render Team SDD artifact template',
+    description: 'Render a canonical requirement, design, spec, plan, or check artifact template for a Delivery.',
+    inputSchema: templateInputSchema,
+    annotations: readOnlyAnnotations,
+  }, async (input) => jsonResult(await tools.sdd_template(input)));
   server.registerTool('sdd_approve', {
     title: 'Approve Team SDD artifact',
     description: 'Record an approval through the Team SDD Core service.',
     inputSchema: approveInputSchema,
+    annotations: mutationAnnotations,
   }, async (input) => jsonResult(await tools.sdd_approve(input)));
   server.registerTool('sdd_submit_artifact', {
     title: 'Submit Team SDD artifact',
     description: 'Submit an artifact and evidence through Core Gate evaluation.',
     inputSchema: submitInputSchema,
+    annotations: mutationAnnotations,
   }, async (input) => jsonResult(await tools.sdd_submit_artifact(input)));
   server.registerTool('sdd_get_context', {
     title: 'Get Team SDD Agent Context',
     description: 'Get Engine-governed agent instructions, paths, and blockers.',
     inputSchema: contextInputSchema,
+    annotations: readOnlyAnnotations,
   }, async (input) => jsonResult(await tools.sdd_get_context(input)));
   server.registerTool('sdd_assess_design', {
     title: 'Assess Team SDD Design need',
     description: 'Recommend whether a feature change needs Design without changing state.',
     inputSchema: assessDesignInputSchema,
+    annotations: readOnlyAnnotations,
   }, async (input) => jsonResult(await tools.sdd_assess_design(input)));
   server.registerTool('sdd_decide_design', {
     title: 'Record human Team SDD Design decision',
     description: 'Record an auditable human Design decision for a feature change.',
     inputSchema: decideDesignInputSchema,
+    annotations: mutationAnnotations,
   }, async (input) => jsonResult(await tools.sdd_decide_design(input)));
 
   return server;

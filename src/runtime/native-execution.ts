@@ -1,3 +1,4 @@
+import { defaultProjectConfig, resolveProjectCheckCommands, type ProjectChecks } from '../config/project-config.js';
 import type { ExecutionDelegation } from '../domain/types.js';
 import type { LogicalSkill } from './logical-skills.js';
 import { independentReviewInstructions, independentReviewSection } from './review-policy.js';
@@ -11,19 +12,28 @@ const nativePlanInstructions: readonly string[] = [
   '只规划 Spec `Scope` 覆盖的内容；依赖与约束沿用 spec.md，不新增范围。',
 ];
 
-const nativeImplementationInstructions: readonly string[] = [
-  '按 plan.md 的 Task 逐项实现，只改本 Spec `Scope` 覆盖的代码，并遵守它的 `Constraints`。',
-  '每个 Task 先写或补测试再实现（RED → GREEN），不要跳过失败步骤。',
-  '运行项目固定检查：npm test、npm run typecheck、npm run build；不适用或无法运行的项要说明原因，不得直接写 PASS。',
-  '不得修改 delivery.yaml、事件日志或审批记录。',
-];
+function formatProjectChecks(checks: ProjectChecks = defaultProjectConfig.checks): string {
+  const commands = resolveProjectCheckCommands(checks);
+  return `${commands.test.join(' ')}、${commands.typecheck.join(' ')}、${commands.build.join(' ')}`;
+}
 
-const nativeCheckInstructions: readonly string[] = [
-  '运行项目固定检查并记录真实结果：npm test、npm run typecheck、npm run build。',
-  `在 check.md 记录 ## Automated Verification 的 Tests/Build/Static Checks PASS、## Acceptance Criteria 的逐条 AC-<数字> PASS、## Code Review 的 Critical Issues: 0 与 Important Issues: 0、## Fresh Verification Evidence 的 Command/Occurred At/Result。`,
-  `在 ## ${independentReviewSection} 记录独立审查的 Reviewer、Reviewed Version、Scope、Dispatch、Result、Blocking Issues、Re-review；宿主没有派发统计时写 unknown。`,
-  '本方完成、接口契约兼容证据、真实联调分别记录；只有 Acceptance Criteria 明确包含真实联调时才必须等真实联调证据，Mock 通过不得冒充联调通过。',
-];
+function nativeImplementationInstructions(checks?: ProjectChecks): readonly string[] {
+  return [
+    '按 plan.md 的 Task 逐项实现，只改本 Spec `Scope` 覆盖的代码，并遵守它的 `Constraints`。',
+    '每个 Task 先写或补测试再实现（RED → GREEN），不要跳过失败步骤。',
+    `运行项目固定检查：${formatProjectChecks(checks)}；不适用或无法运行的项要说明原因，不得直接写 PASS。`,
+    '不得修改 delivery.yaml、事件日志或审批记录。',
+  ];
+}
+
+function nativeCheckInstructions(checks?: ProjectChecks): readonly string[] {
+  return [
+    `运行项目固定检查并记录真实结果：${formatProjectChecks(checks)}。`,
+    `在 check.md 记录 ## Automated Verification 的 Tests/Build/Static Checks PASS、## Acceptance Criteria 的逐条 AC-<数字> PASS、## Code Review 的 Critical Issues: 0 与 Important Issues: 0、## Fresh Verification Evidence 的 Command/Occurred At/Result。`,
+    `在 ## ${independentReviewSection} 记录独立审查的 Reviewer、Reviewed Version、Scope、Dispatch、Result、Blocking Issues、Re-review；宿主没有派发统计时写 unknown。`,
+    '本方完成、接口契约兼容证据、真实联调分别记录；只有 Acceptance Criteria 明确包含真实联调时才必须等真实联调证据，Mock 通过不得冒充联调通过。',
+  ];
+}
 
 export function implementationDispatchInstruction(delegation: ExecutionDelegation): string {
   return delegation === 'inline'
@@ -35,6 +45,7 @@ export function nativeExecutionInstructions(
   logicalSkill: LogicalSkill,
   delegation: ExecutionDelegation,
   mcp: boolean,
+  checks?: ProjectChecks,
 ): readonly string[] {
   const submitPlan = mcp
     ? '完成后调用 sdd_submit_artifact，提交 kind=plan 和当前 Spec ID。'
@@ -46,9 +57,9 @@ export function nativeExecutionInstructions(
     case 'implementation-plan':
       return [...nativePlanInstructions, submitPlan];
     case 'implementation':
-      return [...nativeImplementationInstructions, implementationDispatchInstruction(delegation), ...independentReviewInstructions, ...nativeCheckInstructions, submitCheck];
+      return [...nativeImplementationInstructions(checks), implementationDispatchInstruction(delegation), ...independentReviewInstructions, ...nativeCheckInstructions(checks), submitCheck];
     case 'verification':
-      return [...nativeCheckInstructions, submitCheck];
+      return [...nativeCheckInstructions(checks), submitCheck];
     default:
       return [];
   }

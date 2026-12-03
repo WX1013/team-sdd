@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { defaultProjectConfig, readProjectConfig, writeProjectConfig } from '../../src/config/project-config.js';
+import { checkPresets, defaultProjectConfig, gradleWrapperFile, readProjectConfig, resolveProjectCheckCommands, writeProjectConfig } from '../../src/config/project-config.js';
 import { LocalDeliveryRepository, LocalEventRepository } from '../../src/storage/local-repositories.js';
 import { createSddService } from '../../src/workflow/service.js';
 
@@ -50,6 +50,63 @@ describe('project configuration and repository enumeration', () => {
     await writeFile(join(root, '.sdd/config.yaml'), 'version: 1\nexecution:\n  strategy: auto\nchecks:\n  test: [npm, run, test]\n  typecheck: [npm, run, typecheck]\n  build: [npm, run, build]\n');
 
     await expect(readProjectConfig(root)).rejects.toMatchObject({ code: 'INVALID_PROJECT_CONFIG' });
+  });
+
+  it('supports allowlisted multi-language check presets while rejecting arbitrary commands', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.init();
+
+    const maven = await service.setCheckPreset({ preset: 'maven' });
+    expect(maven.checks).toEqual({
+      test: ['mvn', 'test'],
+      typecheck: ['mvn', 'test-compile'],
+      build: ['mvn', 'package', '-DskipTests'],
+    });
+    await expect(readProjectConfig(root)).resolves.toMatchObject({
+      checks: {
+        test: ['mvn', 'test'],
+        typecheck: ['mvn', 'test-compile'],
+        build: ['mvn', 'package', '-DskipTests'],
+      },
+    });
+
+    const go = await service.setCheckPreset({ preset: 'go' });
+    expect(go.checks).toEqual({
+      test: ['go', 'test', './...'],
+      typecheck: ['go', 'vet', './...'],
+      build: ['go', 'build', './...'],
+    });
+
+    await writeFile(join(root, '.sdd/config.yaml'), [
+      'version: 1',
+      'execution:',
+      '  method: native',
+      '  delegation: auto',
+      'checks:',
+      '  test: [sh, -c, "echo pwned"]',
+      '  typecheck: [go, vet, ./...]',
+      '  build: [go, build, ./...]',
+      '',
+    ].join('\n'));
+    await expect(readProjectConfig(root)).rejects.toMatchObject({ code: 'INVALID_PROJECT_CONFIG' });
+  });
+
+  it('resolves the Gradle wrapper for Windows without changing the portable configuration', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.init();
+    const { checks } = await service.setCheckPreset({ preset: 'gradle' });
+
+    expect(gradleWrapperFile('win32')).toBe('gradlew.bat');
+    expect(resolveProjectCheckCommands(checks, 'win32')).toEqual({
+      test: ['.\\gradlew.bat', 'test'],
+      typecheck: ['.\\gradlew.bat', 'compileJava', 'compileTestJava'],
+      build: ['.\\gradlew.bat', 'build', '-x', 'test'],
+    });
+    expect(resolveProjectCheckCommands(checks, 'linux')).toEqual(checkPresets.gradle);
+    expect(resolveProjectCheckCommands(checkPresets.go, 'win32')).toEqual(checkPresets.go);
+    expect((await readProjectConfig(root)).checks.test).toEqual(['./gradlew', 'test']);
   });
 
   it('reads a strict snake_case logical_skills override from project configuration', async () => {

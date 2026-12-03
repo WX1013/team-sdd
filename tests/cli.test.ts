@@ -129,6 +129,54 @@ describe('sdd CLI', () => {
     expect(result.stdout).not.toMatch(/\b(TBD|TODO)\b/i);
   });
 
+  it('lists all Deliveries in plain text and JSON formats', async () => {
+    const root = await createRoot();
+    const empty = await runCli(['list'], root);
+    expect(empty.exitCode).toBe(0);
+    expect(empty.stdout).toContain('No Deliveries found.');
+
+    await runCli(['new', 'DLV-002', '--title', 'CSV export', '--type', 'FEATURE_CHANGE'], root);
+    await runCli(['new', 'DLV-001', '--title', 'Student records', '--type', 'APPLICATION_INIT'], root);
+
+    const text = await runCli(['list'], root);
+    expect(text.exitCode).toBe(0);
+    expect(text.stdout).toContain('DLV-001 · Student records · APPLICATION_INIT · REQUIREMENT');
+    expect(text.stdout).toContain('DLV-002 · CSV export · FEATURE_CHANGE · REQUIREMENT');
+    expect(text.stdout.indexOf('DLV-001')).toBeLessThan(text.stdout.indexOf('DLV-002'));
+
+    const json = await runCli(['list', '--json'], root);
+    expect(json.exitCode).toBe(0);
+    expect(JSON.parse(json.stdout)).toMatchObject({
+      deliveries: [
+        { id: 'DLV-001', title: 'Student records', type: 'APPLICATION_INIT', state: 'REQUIREMENT', activity: 'REQUIREMENT', specCount: 0, completedSpecCount: 0 },
+        { id: 'DLV-002', title: 'CSV export', type: 'FEATURE_CHANGE', state: 'REQUIREMENT', activity: 'REQUIREMENT', specCount: 0, completedSpecCount: 0 },
+      ],
+      invalid: [],
+    });
+
+    await mkdir(join(root, 'sdd/deliveries/DLV-999'), { recursive: true });
+    await writeFile(join(root, 'sdd/deliveries/DLV-999/delivery.yaml'), 'not: [valid');
+    await mkdir(join(root, 'sdd/deliveries/broken-dir'), { recursive: true });
+
+    const resilientJson = await runCli(['list', '--json'], root);
+    expect(resilientJson.exitCode).toBe(0);
+    expect(JSON.parse(resilientJson.stdout)).toMatchObject({
+      deliveries: [
+        expect.objectContaining({ id: 'DLV-001' }),
+        expect.objectContaining({ id: 'DLV-002' }),
+      ],
+      invalid: [
+        expect.objectContaining({ id: 'DLV-999', code: 'INVALID_DELIVERY_METADATA' }),
+        expect.objectContaining({ id: 'broken-dir', code: 'INVALID_DELIVERY_ID' }),
+      ],
+    });
+    const resilientText = await runCli(['list'], root);
+    expect(resilientText.exitCode).toBe(0);
+    expect(resilientText.stdout).toContain('DLV-001 · Student records');
+    expect(resilientText.stdout).toContain('Invalid Deliveries:');
+    expect(resilientText.stdout).toContain('DLV-999');
+  });
+
   it('rejects a Spec template without a Spec Pack ID', async () => {
     const root = await createRoot();
     await runCli(['new', 'DLV-001', '--title', 'Records', '--type', 'APPLICATION_INIT'], root);
@@ -137,5 +185,40 @@ describe('sdd CLI', () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain('requires --spec');
+  });
+
+  it('prints Plan, Spec Check, and Delivery Check templates through the CLI', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.createDelivery({ id: 'DLV-001', title: 'Records', type: 'FEATURE_CHANGE' });
+    await service.decideDesign({ deliveryId: 'DLV-001', required: false, reason: 'Small change', approvedBy: 'reviewer' });
+    const path = requirementPath(root, 'DLV-001');
+    await mkdir(join(path, '..'), { recursive: true });
+    await writeFile(path, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved');
+    await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
+    await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'requirement' });
+    await service.createSpecPack({ deliveryId: 'DLV-001', id: 'SP-001', title: 'Records', acceptanceCriteria: ['AC-001'] });
+
+    const plan = await runCli(['template', 'plan', 'DLV-001', '--spec', 'SP-001'], root);
+    const specCheck = await runCli(['template', 'check', 'DLV-001', '--spec', 'SP-001'], root);
+    const deliveryCheck = await runCli(['template', 'check', 'DLV-001'], root);
+    const missingSpec = await runCli(['template', 'plan', 'DLV-001'], root);
+
+    expect(plan.exitCode).toBe(0);
+    expect(plan.stdout).toContain('#### Test');
+    expect(plan.stdout).toContain('AC-001');
+    expect(specCheck.exitCode).toBe(0);
+    expect(specCheck.stdout).toContain('## Independent Review');
+    expect(deliveryCheck.exitCode).toBe(0);
+    expect(deliveryCheck.stdout).toContain('# Delivery Check');
+    expect(missingSpec.exitCode).toBe(1);
+    expect(missingSpec.stderr).toContain('requires --spec');
+
+    // Invalid project config must fail loudly rather than silently falling back to Node checks.
+    await mkdir(join(root, '.sdd'), { recursive: true });
+    await writeFile(join(root, '.sdd/config.yaml'), 'version: 1\nexecution:\n  method: native\n  delegation: auto\nchecks:\n  test: [sh, -c, bad]\n  typecheck: [npm, run, typecheck]\n  build: [npm, run, build]\n');
+    const invalidConfigPlan = await runCli(['template', 'plan', 'DLV-001', '--spec', 'SP-001'], root);
+    expect(invalidConfigPlan.exitCode).toBe(1);
+    expect(invalidConfigPlan.stderr).toContain('Invalid project configuration');
   });
 });

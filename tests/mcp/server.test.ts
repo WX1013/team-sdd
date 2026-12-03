@@ -34,8 +34,17 @@ describe('Team SDD stdio MCP server', () => {
     try {
       const tools = await client.listTools();
       expect(tools.tools.map(({ name }) => name)).toEqual(expect.arrayContaining([
-        'sdd_select_execution', 'sdd_new', 'sdd_status', 'sdd_next', 'sdd_verify', 'sdd_approve', 'sdd_submit_artifact', 'sdd_get_context',
+        'sdd_list', 'sdd_select_execution', 'sdd_new', 'sdd_spec_create', 'sdd_status', 'sdd_next',
+        'sdd_verify', 'sdd_inspect', 'sdd_doctor', 'sdd_template', 'sdd_approve', 'sdd_submit_artifact',
+        'sdd_get_context', 'sdd_assess_design', 'sdd_decide_design',
       ]));
+      const byName = new Map(tools.tools.map((tool) => [tool.name, tool]));
+      expect(byName.get('sdd_list')?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false, idempotentHint: true });
+      expect(byName.get('sdd_doctor')?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false, idempotentHint: true });
+      expect(byName.get('sdd_select_execution')?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: true });
+      expect(byName.get('sdd_approve')?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
+      expect(byName.get('sdd_decide_design')?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
+      expect(byName.get('sdd_submit_artifact')?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
 
       const selected = await client.callTool({ name: 'sdd_select_execution', arguments: { root, deliveryId: 'DLV-001', method: 'native', delegation: 'inline', selectedBy: 'developer' } });
       expect(JSON.stringify(selected)).toContain('true');

@@ -35,6 +35,7 @@ describe('Delivery ID parsing', () => {
     const lockfile = JSON.parse(await readFile('package-lock.json', 'utf8')) as { version: string; packages: Record<string, { version?: string }> };
     const templatePlugin = JSON.parse(await readFile('templates/codex/plugins/team-sdd/.codex-plugin/plugin.json', 'utf8')) as { version: string };
     const repositoryPlugin = JSON.parse(await readFile('plugins/team-sdd/.codex-plugin/plugin.json', 'utf8')) as { version: string };
+    const claudePlugin = JSON.parse(await readFile('plugins/team-sdd/.claude-plugin/plugin.json', 'utf8')) as { version: string };
     const mcpServer = await readFile('src/mcp/server.ts', 'utf8');
     const cli = await readFile('src/cli.ts', 'utf8');
 
@@ -42,6 +43,7 @@ describe('Delivery ID parsing', () => {
     expect(lockfile.packages[''].version).toBe(manifest.version);
     expect(templatePlugin.version).toBe(manifest.version);
     expect(repositoryPlugin.version).toBe(manifest.version);
+    expect(claudePlugin.version).toBe(manifest.version);
     expect(mcpServer).toContain("import { packageVersion } from '../package-info.js';");
     expect(cli).toContain("from './package-info.js';");
   });

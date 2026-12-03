@@ -14,7 +14,7 @@ description: 把已批准的 Team SDD 需求和技术方案拆成可独立交付
 1. 运行 `npx sdd agent context <Delivery ID> --json`，或在 MCP 已配置时调用 `sdd_get_context`。交付状态必须已经是 `SPEC`，且需求基线和技术方案的批准对应当前文件。否则停止，先完成对应批准，不创建 Pack。
 2. 只依据这两份已批准产物划分。每个 Pack 是本次负责范围内可独立验收的一条业务能力，带上本方接口、数据、行为和验证。足够小的需求可以只有一个 Pack；同一 CRUD 的技术层可放在同一包，不按 Mapper/Service/接口微步骤强行分包。前后端由不同开发者负责时，以已批准范围和接口契约为边界，不把对端实现自动纳入本方。不要单拆一个没有独立结果的公共底座。
 3. 多个 Pack 都会用到的基线规则，写入各自的 `Constraints`。无法单独证明价值的切片，并入它服务的那条能力。
-4. 用当前仓库已安装的 Team SDD 命令创建 Pack：`npx sdd spec create <deliveryId> <specId> --title <title> --acceptance-criterion <AC-n>`。有前置时加上 `--depends-on`。Spec ID 形如 `SP-` 后接字母或数字。前置必须已经存在，所以先创建没有前置的 Pack。不要手改 Delivery 元数据或事件日志。当前 MCP 没有创建 Pack 的工具。
+4. 用当前仓库已安装的 Team SDD 命令或 MCP 创建 Pack：CLI `npx sdd spec create <deliveryId> <specId> --title <title> --acceptance-criterion <AC-n>`（有前置时加上 `--depends-on`），或在 MCP 已配置时调用 `sdd_spec_create`。Spec ID 形如 `SP-` 后接字母或数字。前置必须已经存在，所以先创建没有前置的 Pack。不要手改 Delivery 元数据或事件日志。
 5. 创建命令只生成带必需章节的 `spec.md`，依赖关系记在元数据中，正文里的 `Dependencies` 初始为 `None`。接着只改这个 `spec.md`。有前置时，把同样的 Spec ID 写入 `Dependencies`；没有前置时保持 `None`。这一节只出现真正的前置 ID。
 6. 在 `Requirement Sources` 中，为每项覆盖需求逐字复制需求基线的 `- 编号：<值>` 行。不得改变拼写、格式或含义，也不要另造一套编号。基线中如果存在 `REQ-` 或 `BR-`，每个标识至少出现在一个 Pack 的该节里。
 7. 每条验收条件使用稳定的 `AC-<数字>`，并写成可以判定通过或失败的可观察结果。创建之后不改号。后续 Plan 和 Check 会按这些标识逐项要求覆盖。

@@ -1,7 +1,8 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { requirementPath } from '../../src/artifacts/artifact-store.js';
 import { createToolHandlers } from '../../src/mcp/tools.js';
 import { createSddService } from '../../src/workflow/service.js';
 
@@ -70,5 +71,63 @@ describe('Team SDD MCP Tool adapters', () => {
       ok: false,
       error: { code: 'INVALID_TOOL_INPUT' },
     });
+  });
+
+  it('lists Deliveries, creates Spec Packs, inspects approvals, diagnoses, and renders templates via MCP', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.createDelivery({ id: 'DLV-001', title: 'Records', type: 'FEATURE_CHANGE' });
+    await service.decideDesign({ deliveryId: 'DLV-001', required: false, reason: 'Small change', approvedBy: 'reviewer' });
+    const reqPath = requirementPath(root, 'DLV-001');
+    await mkdir(join(reqPath, '..'), { recursive: true });
+    await writeFile(reqPath, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved');
+    await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
+
+    const tools = createToolHandlers();
+    await expect(tools.sdd_list({ root })).resolves.toMatchObject({
+      ok: true,
+      data: { deliveries: [expect.objectContaining({ id: 'DLV-001', state: 'REQUIREMENT' })] },
+    });
+    await expect(tools.sdd_inspect({ root, deliveryId: 'DLV-001' })).resolves.toMatchObject({
+      ok: true,
+      data: { approvalsCurrent: { requirement: true, design: false, spec: false } },
+    });
+
+    await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'requirement' });
+    await expect(tools.sdd_spec_create({
+      root,
+      deliveryId: 'DLV-001',
+      id: 'SP-001',
+      title: 'Records CRUD',
+      acceptanceCriteria: ['AC-001'],
+    })).resolves.toMatchObject({ ok: true, data: { ok: true } });
+
+    await expect(tools.sdd_template({ root, deliveryId: 'DLV-001', kind: 'plan', specId: 'SP-001' })).resolves.toMatchObject({
+      ok: true,
+      data: { kind: 'plan', specId: 'SP-001', template: expect.stringContaining('#### Verification') },
+    });
+    await expect(tools.sdd_template({ root, deliveryId: 'DLV-001', kind: 'check', specId: 'SP-001' })).resolves.toMatchObject({
+      ok: true,
+      data: { kind: 'check', specId: 'SP-001', template: expect.stringContaining('## Independent Review') },
+    });
+    await expect(tools.sdd_template({ root, deliveryId: 'DLV-001', kind: 'check' })).resolves.toMatchObject({
+      ok: true,
+      data: { kind: 'check', template: expect.stringContaining('# Delivery Check') },
+    });
+    await expect(tools.sdd_template({ root, deliveryId: 'DLV-001', kind: 'spec' })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'SPEC_ID_REQUIRED' },
+    });
+
+    await mkdir(join(root, '.sdd'), { recursive: true });
+    await writeFile(join(root, '.sdd/config.yaml'), 'version: 1\nexecution:\n  method: native\n  delegation: auto\nchecks:\n  test: [sh, -c, bad]\n  typecheck: [npm, run, typecheck]\n  build: [npm, run, build]\n');
+    await expect(tools.sdd_template({ root, deliveryId: 'DLV-001', kind: 'plan', specId: 'SP-001' })).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_PROJECT_CONFIG' },
+    });
+
+    const doctor = await tools.sdd_doctor({ root });
+    expect(doctor.ok).toBe(false);
+    expect(doctor.findings).toEqual(expect.arrayContaining([expect.objectContaining({ code: 'PROJECT_CONFIG_INVALID' })]));
   });
 });

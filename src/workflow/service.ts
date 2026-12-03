@@ -1,10 +1,10 @@
 import { buildAgentContext } from '../runtime/agent-context.js';
-import { access, lstat, mkdir, readFile, rmdir } from 'node:fs/promises';
+import { access, lstat, mkdir, readdir, readFile, rmdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ArtifactStore, deliveryDirectory, sha256, type ArtifactKind } from '../artifacts/artifact-store.js';
 import { auditDelivery, auditRepository } from '../audit/repository-audit.js';
 import type { AuditFinding, AuditResult } from '../audit/types.js';
-import { defaultProjectConfig, initializeProjectConfig, readProjectConfig, writeProjectConfig, type ProjectConfig, type ProjectExecutionStrategy } from '../config/project-config.js';
+import { checkPresetNames, checkPresets, defaultProjectConfig, detectCheckPreset, gradleWrapperFile, initializeProjectConfig, readProjectConfig, writeProjectConfig, type CheckPreset, type ProjectConfig, type ProjectExecutionStrategy } from '../config/project-config.js';
 import { DomainError } from '../domain/errors.js';
 import { transitionDelivery } from '../domain/transitions.js';
 import { designImpacts, parseDeliveryId, parseSpecId, type ApprovalArtifact, type DeliveryId, type DeliveryMetadata, type DeliveryType, type DesignDecision, type DesignImpact, type ExecutionMethod, type ExecutionDelegation, type SpecId, type SpecSummary, type WorkflowEvent } from '../domain/types.js';
@@ -12,7 +12,7 @@ import { evaluateDesignGate, evaluateRequirementGate } from '../gates/requiremen
 import { evaluateCheckGate, evaluateDeliveryCheckGate, evaluatePlanGate, evaluateSpecGate } from '../gates/specs.js';
 import type { GateFinding, GateResult } from '../gates/types.js';
 import { inspectGitHook, installGitHook } from '../integrations/git-hook.js';
-import { agentNames, createProjectAgentInstaller, type AgentName, type AgentSelection } from '../agents/index.js';
+import { agentNames, createProjectAgentInstaller, hasTeamSddClaudeGuardHook, type AgentName, type AgentSelection } from '../agents/index.js';
 import { resolveActivity, type Activity } from '../runtime/next-context.js';
 import { executionMethods, executionDelegations } from '../domain/types.js';
 import { reviewCapabilityFor, type AgentCapabilities } from '../runtime/capabilities.js';
@@ -32,6 +32,26 @@ export type SelectExecutionInput = DeliveryRef & { method: ExecutionMethod; dele
 export type ApproveInput = DeliveryRef & { artifact: ApprovalArtifact; approvedBy: string };
 export type CommandResult = { ok: true };
 export type StatusResult = { delivery: DeliveryMetadata };
+export type DeliveryListItem = {
+  id: DeliveryId;
+  title: string;
+  type: DeliveryType;
+  state: DeliveryMetadata['state'];
+  activity: Activity;
+  activeSpec?: { id: SpecId; title: string; state: SpecSummary['state'] };
+  specCount: number;
+  completedSpecCount: number;
+};
+export type InvalidDeliveryItem = {
+  id: string;
+  path: string;
+  code: string;
+  message: string;
+};
+export type ListDeliveriesResult = {
+  deliveries: DeliveryListItem[];
+  invalid: InvalidDeliveryItem[];
+};
 export type VerificationResult = GateResult & { activity: Activity };
 export type NextResult = {
   activity: Activity;
@@ -81,6 +101,7 @@ export type SddService = {
   selectExecution(input: SelectExecutionInput): Promise<CommandResult>;
   setExecutionDefaults(input: { method?: ExecutionMethod; delegation?: ExecutionDelegation }): Promise<ProjectConfig>;
   createSpecPack(input: CreateSpecPackInput): Promise<CommandResult>;
+  listDeliveries(): Promise<ListDeliveriesResult>;
   getStatus(input: DeliveryRef): Promise<StatusResult>;
   approve(input: ApproveInput): Promise<CommandResult>;
   submitArtifact(input: SubmitArtifactInput): Promise<SubmissionResult>;
@@ -91,7 +112,9 @@ export type SddService = {
   inspect(input: DeliveryRef): Promise<InspectionResult>;
   events(input: DeliveryRef): Promise<WorkflowEvent[]>;
   getConfig(): Promise<ProjectConfig>;
+  readArtifact(input: { deliveryId: DeliveryId; kind: ArtifactKind; specId?: SpecId }): Promise<string | undefined>;
   setExecutionStrategy(input: { strategy: ProjectExecutionStrategy }): Promise<ProjectConfig>;
+  setCheckPreset(input: { preset: CheckPreset }): Promise<ProjectConfig>;
   repair(input: DeliveryRef & { apply?: boolean }): Promise<RepairResult>;
 };
 
@@ -159,7 +182,7 @@ export function createSddService({ root, nodeVersion = process.versions.node }: 
     const context = buildAgentContext({
       delivery, activity: verification.activity, artifacts: requiredArtifacts,
       blockers: verification.ok ? [] : verification.findings,
-      capabilities, projectExecution: config.execution, logicalSkillOverrides: config.logicalSkills,
+      capabilities, projectExecution: config.execution, projectChecks: config.checks, logicalSkillOverrides: config.logicalSkills,
     });
     return { activity: verification.activity, requiredArtifacts, blockers: context.blockers, skillRuntime: context.skillRuntime };
   }
@@ -348,6 +371,61 @@ function errorMessage(error: unknown): string {
       return { ok: true };
     },
 
+    async listDeliveries(): Promise<ListDeliveriesResult> {
+      const directory = join(root, 'sdd', 'deliveries');
+      let entries: Array<{ isDirectory(): boolean; name: string }>;
+      try {
+        entries = await readdir(directory, { withFileTypes: true });
+      } catch (error: unknown) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { deliveries: [], invalid: [] };
+        throw error;
+      }
+
+      const items: DeliveryListItem[] = [];
+      const invalid: InvalidDeliveryItem[] = [];
+      const dirs = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+
+      for (const name of dirs) {
+        let parsedId: DeliveryId;
+        try {
+          parsedId = parseDeliveryId(name);
+        } catch (error) {
+          invalid.push({
+            id: name,
+            path: join('sdd', 'deliveries', name),
+            code: error instanceof DomainError ? error.code : 'INVALID_DELIVERY_ID',
+            message: errorMessage(error),
+          });
+          continue;
+        }
+        try {
+          const delivery = await deliveries.read(parsedId);
+          const activity = resolveActivity(delivery);
+          const active = delivery.specs.find((spec) => spec.state !== 'DONE');
+          const completedSpecCount = delivery.specs.filter((spec) => spec.state === 'DONE').length;
+          items.push({
+            id: delivery.id,
+            title: delivery.title,
+            type: delivery.type,
+            state: delivery.state,
+            activity,
+            ...(active ? { activeSpec: { id: active.id, title: active.title, state: active.state } } : {}),
+            specCount: delivery.specs.length,
+            completedSpecCount,
+          });
+        } catch (error) {
+          invalid.push({
+            id: parsedId,
+            path: join('sdd', 'deliveries', parsedId, 'delivery.yaml'),
+            code: error instanceof DomainError ? error.code : 'INVALID_DELIVERY_METADATA',
+            message: errorMessage(error),
+          });
+        }
+      }
+
+      return { deliveries: items, invalid };
+    },
+
     async getStatus(input): Promise<StatusResult> {
       return { delivery: await getDelivery(input.deliveryId) };
     },
@@ -487,8 +565,9 @@ function errorMessage(error: unknown): string {
         ));
       }
 
+      let projectConfig: ProjectConfig | undefined;
       try {
-        await readProjectConfig(root);
+        projectConfig = await readProjectConfig(root);
       } catch (error) {
         findings.push(diagnosticFinding(
           'PROJECT_CONFIG_INVALID',
@@ -498,25 +577,31 @@ function errorMessage(error: unknown): string {
         ));
       }
 
-      try {
-        const packageJson = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as { scripts?: Record<string, unknown> };
-        for (const command of ['test', 'typecheck', 'build']) {
-          if (typeof packageJson.scripts?.[command] !== 'string') {
-            findings.push(diagnosticFinding(
-              'PACKAGE_COMMAND_MISSING',
-              `The package command ${command} is not configured.`,
-              'package.json',
-              `Add the ${command} package script before running Team SDD CI verification.`,
-            ));
+      const activeCheckPreset = projectConfig ? (detectCheckPreset(projectConfig.checks) ?? 'node') : 'node';
+      if (activeCheckPreset === 'node') {
+        try {
+          const packageJson = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as { scripts?: Record<string, unknown> };
+          for (const command of ['test', 'typecheck', 'build']) {
+            if (typeof packageJson.scripts?.[command] !== 'string') {
+              findings.push(diagnosticFinding(
+                'PACKAGE_COMMAND_MISSING',
+                `The package command ${command} is not configured.`,
+                'package.json',
+                `Add the ${command} package script before running Team SDD CI verification.`,
+              ));
+            }
           }
+        } catch (error) {
+          findings.push(diagnosticFinding(
+            'PACKAGE_MANIFEST_INVALID',
+            `Unable to inspect package commands: ${errorMessage(error)}`,
+            'package.json',
+            'Restore a readable package.json with test, typecheck, and build scripts.',
+          ));
         }
-      } catch (error) {
-        findings.push(diagnosticFinding(
-          'PACKAGE_MANIFEST_INVALID',
-          `Unable to inspect package commands: ${errorMessage(error)}`,
-          'package.json',
-          'Restore a readable package.json with test, typecheck, and build scripts.',
-        ));
+      } else {
+        const manifestCheck = await inspectPresetManifest(root, activeCheckPreset);
+        if (manifestCheck) findings.push(manifestCheck);
       }
 
       let installedAgents: AgentSelection = [];
@@ -551,6 +636,34 @@ function errorMessage(error: unknown): string {
               `Project MCP server is missing or invalid: ${errorMessage(error)}`,
               '.mcp.json',
               'Run sdd agents sync --agents <selection>.',
+            ));
+          }
+        }
+        if (installedAgents.includes('claude')) {
+          try {
+            const raw = await readFile(join(root, '.claude', 'settings.json'), 'utf8');
+            const settings = JSON.parse(raw) as unknown;
+            if (!hasTeamSddClaudeGuardHook(settings)) throw new Error('Team SDD PreToolUse guard hook is missing');
+          } catch (error) {
+            findings.push(diagnosticFinding(
+              'CLAUDE_GUARD_HOOK_MISSING',
+              `Claude PreToolUse guard hook is missing or invalid: ${errorMessage(error)}`,
+              '.claude/settings.json',
+              'Run sdd agents sync --agents claude.',
+            ));
+          }
+        }
+        if (installedAgents.includes('cursor')) {
+          try {
+            const raw = await readFile(join(root, '.cursor', 'mcp.json'), 'utf8');
+            const config = JSON.parse(raw) as { mcpServers?: Record<string, unknown> };
+            if (!config.mcpServers?.['team-sdd']) throw new Error('team-sdd Cursor MCP server is missing');
+          } catch (error) {
+            findings.push(diagnosticFinding(
+              'CURSOR_MCP_SERVER_MISSING',
+              `Cursor MCP server is missing or invalid: ${errorMessage(error)}`,
+              '.cursor/mcp.json',
+              'Run sdd agents sync --agents cursor.',
             ));
           }
         }
@@ -637,12 +750,30 @@ function errorMessage(error: unknown): string {
       return readProjectConfig(root);
     },
 
+    async readArtifact(input): Promise<string | undefined> {
+      try {
+        return await artifacts.read(input);
+      } catch {
+        return undefined;
+      }
+    },
+
     async setExecutionStrategy(input): Promise<ProjectConfig> {
       if (!(['auto', 'inline', 'subagent'] as readonly unknown[]).includes(input.strategy)) {
         throw new DomainError('EXECUTION_STRATEGY_UNSUPPORTED', `Unsupported execution strategy: ${String(input.strategy)}`);
       }
       const current = await readProjectConfig(root);
       const updated: ProjectConfig = { ...current, execution: { ...current.execution, delegation: input.strategy } };
+      await writeProjectConfig(root, updated);
+      return updated;
+    },
+
+    async setCheckPreset(input): Promise<ProjectConfig> {
+      if (!(checkPresetNames as readonly unknown[]).includes(input.preset)) {
+        throw new DomainError('CHECK_PRESET_UNSUPPORTED', `Unsupported check preset: ${String(input.preset)}. Use one of: ${checkPresetNames.join(', ')}`);
+      }
+      const current = await readProjectConfig(root);
+      const updated: ProjectConfig = { ...current, checks: checkPresets[input.preset] };
       await writeProjectConfig(root, updated);
       return updated;
     },
@@ -711,4 +842,64 @@ async function isRegularRuntimeFile(root: string): Promise<boolean> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
   }
+}
+
+async function inspectPresetManifest(root: string, preset: Exclude<CheckPreset, 'node'>): Promise<AuditFinding | undefined> {
+  const candidates: Record<Exclude<CheckPreset, 'node'>, { files: readonly string[]; artifact: string }> = {
+    maven: { files: ['pom.xml'], artifact: 'pom.xml' },
+    gradle: { files: ['build.gradle', 'build.gradle.kts'], artifact: 'build.gradle' },
+    go: { files: ['go.mod'], artifact: 'go.mod' },
+    python: { files: ['pyproject.toml', 'requirements.txt', 'setup.py'], artifact: 'pyproject.toml' },
+    dotnet: { files: [], artifact: '*.csproj' },
+  };
+  const spec = candidates[preset];
+  let foundManifest = false;
+  if (preset === 'dotnet') {
+    try {
+      const entries = await readdir(root);
+      foundManifest = entries.some((name) => name.endsWith('.csproj') || name.endsWith('.sln'));
+    } catch {
+      foundManifest = false;
+    }
+  } else {
+    for (const file of spec.files) {
+      try {
+        await access(join(root, file));
+        foundManifest = true;
+        break;
+      } catch {
+        // try next candidate
+      }
+    }
+  }
+  if (!foundManifest) {
+    return {
+      code: 'PROJECT_MANIFEST_MISSING',
+      message: `Check preset ${preset} expects a project manifest (${spec.artifact}) in the repository root.`,
+      artifact: spec.artifact,
+      nextStep: `Add ${spec.artifact} or switch checks.preset with sdd config set checks.preset <node|maven|gradle|go|python|dotnet>.`,
+    };
+  }
+  if (preset === 'gradle') {
+    const wrapperName = gradleWrapperFile();
+    try {
+      const metadata = await lstat(join(root, wrapperName));
+      if (!metadata.isFile() || (process.platform !== 'win32' && (metadata.mode & 0o111) === 0)) {
+        return {
+          code: 'PROJECT_WRAPPER_MISSING',
+          message: `Check preset gradle requires an executable ./${wrapperName} wrapper in the repository root.`,
+          artifact: wrapperName,
+          nextStep: `Generate the Gradle Wrapper (gradle wrapper) and ensure ./${wrapperName} is executable before running Team SDD CI verification.`,
+        };
+      }
+    } catch {
+      return {
+        code: 'PROJECT_WRAPPER_MISSING',
+        message: `Check preset gradle requires ./${wrapperName} in the repository root.`,
+        artifact: wrapperName,
+        nextStep: `Generate the Gradle Wrapper (gradle wrapper) and ensure ./${wrapperName} is executable before running Team SDD CI verification.`,
+      };
+    }
+  }
+  return undefined;
 }

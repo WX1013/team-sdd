@@ -9,6 +9,7 @@
 ```bash
 npm ci
 npm test
+npm run eval:skills
 npm run typecheck
 npm run build
 node dist/cli.js verify --ci
@@ -74,7 +75,8 @@ npx @zbp/sdd --help
 - Claude Code 项目模板：[`templates/claude/`](./templates/claude/)
 - CodeBuddy 项目模板：[`templates/codebuddy/`](./templates/codebuddy/)
 - Codex 项目快捷命令模板：[`templates/codex/`](./templates/codex/)
-- Codex Logical Skills：[`plugins/team-sdd/`](./plugins/team-sdd/)
+- Cursor 项目模板：[`templates/cursor/`](./templates/cursor/)
+- Codex / Claude Code 标准插件与 Logical Skills：[`plugins/team-sdd/`](./plugins/team-sdd/)
 - 源码调试流程：[`integrations/README.md`](./integrations/README.md)
 
 CodeBuddy 使用项目根目录 `.mcp.json`。安装或文档更新时，必须说明：不存在时才复制配置；存在时保留全部 `mcpServers`，只手工合并 `team-sdd`。不得提供覆盖式复制命令。

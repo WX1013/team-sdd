@@ -1,5 +1,5 @@
 import type { ExecutionDelegation, ExecutionMethod } from '../domain/types.js';
-import type { ProjectExecutionStrategy } from '../config/project-config.js';
+import type { ProjectChecks, ProjectExecutionStrategy } from '../config/project-config.js';
 import type { GateFinding } from '../gates/types.js';
 import type { Activity } from './next-context.js';
 import { logicalSkillFor, type LogicalSkill } from './logical-skills.js';
@@ -42,6 +42,7 @@ export type ResolveSkillRuntimeInput = {
   executionSource?: ExecutionChoiceSource;
   specReview?: boolean;
   deliveryCheck?: boolean;
+  checks?: ProjectChecks;
   capabilities: AgentCapabilities;
 };
 
@@ -93,7 +94,7 @@ export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSk
   const skills = completed ? [] : method === 'native' ? [...route.skills] : effectiveRouteSkills(logicalSkill, route, execution);
   const independentReviewRequired = input.specReview ?? requiresIndependentReview(input.activity);
   const instructions = completed ? ['Delivery is complete. No further action is required.'] : input.deliveryCheck ? deliveryCheckInstructions(input.capabilities.mcp) : nativeExecution
-    ? nativeExecutionInstructions(logicalSkill, execution, input.capabilities.mcp)
+    ? nativeExecutionInstructions(logicalSkill, execution, input.capabilities.mcp, input.checks)
     : [
         ...routeInstructions(route.provider, skills),
         ...(logicalSkill === 'implementation' ? [implementationDispatchInstruction(execution)] : []),

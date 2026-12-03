@@ -113,4 +113,48 @@ describe('project Agent templates', () => {
       }],
     });
   });
+
+  it.each(['new', 'status', 'next', 'approve'] as const)(
+    '%s provides a CLI fallback when MCP is unavailable across Claude, CodeBuddy, and Codex',
+    async (action) => {
+      const files = [
+        `templates/claude/commands/sdd/${action}.md`,
+        `templates/codebuddy/.codebuddy/commands/sdd/${action}.md`,
+        `templates/codex/plugins/team-sdd/skills/sdd-${action}/SKILL.md`,
+      ];
+
+      for (const file of files) {
+        const command = await readFile(file, 'utf8');
+        expect(command).toContain('若 MCP 不可用');
+        expect(command).toContain('npx sdd');
+      }
+    },
+  );
+
+  it('prefers read-only MCP doctor with CLI fallback for Claude, CodeBuddy, and Codex', async () => {
+    for (const file of [
+      'templates/claude/commands/sdd/doctor.md',
+      'templates/codebuddy/.codebuddy/commands/sdd/doctor.md',
+      'templates/codex/plugins/team-sdd/skills/sdd-doctor/SKILL.md',
+    ]) {
+      const command = await readFile(file, 'utf8');
+      expect(command).toContain('mcp__team-sdd__sdd_doctor');
+      expect(command).toContain('node node_modules/@zbp/sdd/dist/cli.js doctor --json');
+      expect(command).toContain('--fix');
+    }
+  });
+
+  it('documents MCP parity for listing, inspection, and Spec Pack creation in shared Skills', async () => {
+    const [workflowSkill, specSplitSkill] = await Promise.all([
+      readFile('plugins/team-sdd/skills/team-sdd/SKILL.md', 'utf8'),
+      readFile('plugins/team-sdd/skills/spec-split/SKILL.md', 'utf8'),
+    ]);
+
+    expect(workflowSkill).toContain('sdd_list');
+    expect(workflowSkill).toContain('sdd_spec_create');
+    expect(workflowSkill).toContain('sdd_inspect');
+    expect(workflowSkill).not.toContain('创建 Spec Pack 仍用 CLI');
+    expect(specSplitSkill).toContain('sdd_spec_create');
+    expect(specSplitSkill).not.toContain('当前 MCP 没有创建 Pack 的工具');
+  });
 });

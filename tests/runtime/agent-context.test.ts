@@ -72,4 +72,89 @@ describe('Agent Runtime', () => {
     expect(context.prompt).toContain('## Skill Runtime');
     expect(context.prompt).toContain('superpowers:writing-plans');
   });
+
+  it('includes Plan and Check templates in Agent Context for native execution', () => {
+    const spec = { id: 'SP-001' as const, title: 'Records', state: 'READY' as const, dependencies: [], acceptanceCriteria: ['AC-001'] };
+    const planContext = buildAgentContext({
+      delivery: { id: 'DLV-001', title: 'Records', state: 'EXECUTION', specs: [spec] },
+      activity: 'PLAN',
+      artifacts: ['sdd/deliveries/DLV-001/specs/SP-001/plan.md'],
+      blockers: [],
+      method: 'native',
+      capabilities: defaultCapabilities,
+    });
+    const checkContext = buildAgentContext({
+      delivery: { id: 'DLV-001', title: 'Records', state: 'EXECUTION', specs: [{ ...spec, state: 'CODE' }] },
+      activity: 'CODE',
+      artifacts: ['sdd/deliveries/DLV-001/specs/SP-001/check.md'],
+      blockers: [],
+      method: 'native',
+      capabilities: defaultCapabilities,
+    });
+    const deliveryCheckContext = buildAgentContext({
+      delivery: { id: 'DLV-001', title: 'Records', state: 'CHECK', specs: [{ ...spec, state: 'DONE' }] },
+      activity: 'CHECK',
+      artifacts: ['sdd/deliveries/DLV-001/check.md'],
+      blockers: [],
+      method: 'native',
+      capabilities: defaultCapabilities,
+    });
+
+    expect(planContext.prompt).toContain('## Artifact Template');
+    expect(planContext.prompt).toContain('#### Verification');
+    expect(planContext.prompt).toContain('npx sdd submit DLV-001 plan --spec SP-001');
+    expect(checkContext.prompt).toContain('## Artifact Template');
+    expect(checkContext.prompt).toContain('## Independent Review');
+    expect(checkContext.prompt).toContain('npx sdd submit DLV-001 check --spec SP-001 --tests "<测试证据>" --build "<构建证据>" --static-check "<静态检查证据>"');
+    expect(deliveryCheckContext.prompt).toContain('## Artifact Template');
+    expect(deliveryCheckContext.prompt).toContain('# Delivery Check');
+    expect(deliveryCheckContext.prompt).toContain('npx sdd submit DLV-001 check');
+  });
+
+  it('threads non-Node check presets into native instructions and templates', () => {
+    const spec = { id: 'SP-001' as const, title: 'Records', state: 'CODE' as const, dependencies: [], acceptanceCriteria: ['AC-001'] };
+    const ctx = buildAgentContext({
+      delivery: { id: 'DLV-001', title: 'Records', state: 'EXECUTION', specs: [spec] },
+      activity: 'CODE',
+      artifacts: ['sdd/deliveries/DLV-001/specs/SP-001/check.md'],
+      blockers: [],
+      method: 'native',
+      projectChecks: {
+        test: ['mvn', 'test'],
+        typecheck: ['mvn', 'test-compile'],
+        build: ['mvn', 'package', '-DskipTests'],
+      },
+      capabilities: defaultCapabilities,
+    });
+
+    expect(ctx.prompt).toContain('mvn test');
+    expect(ctx.prompt).toContain('mvn test-compile');
+    expect(ctx.prompt).toContain('mvn package -DskipTests');
+    expect(ctx.prompt).not.toContain('npm test');
+  });
+
+  it('renders MCP sdd_submit_artifact instructions instead of CLI submit commands for MCP-only Agents without shell', () => {
+    const spec = { id: 'SP-001' as const, title: 'Records', state: 'CODE' as const, dependencies: [], acceptanceCriteria: ['AC-001'] };
+    const reqCtx = buildAgentContext({
+      delivery: { id: 'DLV-001', title: 'Records', state: 'REQUIREMENT' },
+      activity: 'REQUIREMENT',
+      artifacts: ['sdd/deliveries/DLV-001/requirement.md'],
+      blockers: [],
+      capabilities: { ...defaultCapabilities, mcp: true, shell: false },
+    });
+    const checkCtx = buildAgentContext({
+      delivery: { id: 'DLV-001', title: 'Records', state: 'EXECUTION', specs: [spec] },
+      activity: 'CODE',
+      artifacts: ['sdd/deliveries/DLV-001/specs/SP-001/check.md'],
+      blockers: [],
+      method: 'native',
+      capabilities: { ...defaultCapabilities, mcp: true, shell: false },
+    });
+
+    expect(reqCtx.prompt).toContain('sdd_submit_artifact');
+    expect(reqCtx.prompt).not.toContain('sdd submit DLV-001');
+    expect(checkCtx.prompt).toContain('sdd_submit_artifact');
+    expect(checkCtx.prompt).toContain('evidence:');
+    expect(checkCtx.prompt).not.toContain('sdd submit DLV-001');
+  });
 });
