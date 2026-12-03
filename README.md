@@ -1,6 +1,6 @@
 # Team SDD Core
 
-`@zbp/sdd` 是面向团队的受治理研发工作流：Agent 负责完成产物，Core 负责 Gate、审批、状态和事件审计。它可用于 Node、Java、Go、Python、.NET 等工程。能读取项目文件、运行终端命令的 Agent 可使用通用入口；Claude Code、CodeBuddy 与 Codex 还可以选装原生命令。
+`@zbp/sdd` 是面向团队的受治理研发工作流：Agent 负责完成产物，Core 负责 Gate、审批、状态和事件审计。它可用于 Node、Java、Go、Python、.NET 等工程。能读取项目文件、运行终端命令的 Agent 可使用通用入口；Claude Code、CodeBuddy 与 Codex 可选装原生命令，Cursor 可选装项目规则和 MCP。
 
 本页面向业务项目使用者。维护、测试和 Nexus 发布请阅读 [MAINTAINERS.md](./MAINTAINERS.md)。
 
@@ -222,7 +222,9 @@ Core 不启动智能体，不提供强制 token/派发预算。总派发次数�
 
 足够小的需求允许只有一个 Spec；Spec/Plan 引用需求和设计，只写本包范围、AC、步骤、测试意图和验证，避免复制完整设计或预写整份实现。前后端可能由不同开发者负责：本方完成、契约兼容证据、对端真实联调分别记录；仅已批准 AC 明确包含的真实联调才阻塞本方完成，Mock 通过不得冒充真实联调。
 
-历史 DONE 交付及其批准、事件不被重写，无新审查标记的历史已完成 Spec 审查情况为未知。仍在 SPEC/执行中的未完成 Spec 必须补上正文审查条款、取得当前批准、记录执行选择并完成独立审查。新通过的报告 hash 会持续接受审计，删除或修改已接受报告将被报告为过期。
+历史 DONE 交付及其批准、事件不被重写。审计仍会核对必需的审批、事件和产物，以及最终 `check.md` 是否与提交时一致。无新审查标记的历史已完成 Spec 审查情况为未知；仍在 SPEC/执行中的未完成 Spec 必须补上正文审查条款、取得当前批准、记录执行选择并完成独立审查。删除或修改已接受的审查报告会被报告为过期。
+
+独立 MCP 插件只从自身随附的构建或当前项目 Git 边界内的本地 npm 安装加载 Core；不从任意工作区 `dist/` 或 Git 根之外查找。项目本地依赖仍会执行代码，只在信任仓库及依赖时启用 MCP。若直接安装仓库提供的独立 Codex 插件，启动 Codex 前将 `SDD_PROJECT_DIR` 设为已安装 Core 的项目绝对路径（不要指向插件缓存目录）；使用 `init --agents codex --install --register-codex` 的项目级方式无需此变量。宿主写保护针对受支持的编辑工具，不能替代文件系统权限或沙箱。
 
 Delivery Check 的正式结果写在对应章节，例如 `Integration: PASS`、`Regression: PASS`、`Delivery Level Acceptance: PASS`，证据说明另写。用 CLI 或 MCP 单独提交某一项证据时，该项也须以结果开头，例如 `PASS: 12 项集成测试通过` 或 `Integration: PASS (12 项通过)`；备注或代码示例中的 `PASS` 不算结果，任一来源的正式失败不能被另一来源覆盖。
 
@@ -249,4 +251,8 @@ npx sdd verify --hook
 npx sdd verify --ci
 ```
 
-Git Hook 只运行快速流程完整性校验；CI 先审计仓库、审批、事件和 Gate，再运行固定三项检查。Agent 适配或 MCP 配置有冲突时，先运行 `doctor` 和 `agents sync`；不要覆盖现有 `.mcp.json` 或用户自定义的同名命令。
+`repair` 仅补齐已有 Delivery 的派生目录：默认预览，`--apply` 才执行。找不到或无法读取 `delivery.yaml` 时会报错，不会创建空交付。
+
+新 Spec 集审批使用固定的 ID 排序，不依赖系统语言。已有审批会尝试兼容旧的排序，不会自动改写；若旧区域排序仍无法匹配，需由人工核对后按流程处理，不能直接改 hash。
+
+Git Hook 只运行快速流程完整性校验。安装器不会覆盖 Git 当前生效的自定义 Hook 或 Hook 路径（包括全局设置）。Git linked worktree 默认共享仓库配置；多个 worktree 使用 `.githooks` 时，Git 从各自工作目录读取 Hook 文件。CI 先审计仓库、审批、事件和 Gate，再运行固定三项检查（单项最多等待 10 分钟，失败时显示日志尾部）。Agent 适配或 MCP 配置有冲突时，先运行 `doctor` 和 `agents sync`；不要覆盖现有 `.mcp.json` 或用户自定义的同名命令。

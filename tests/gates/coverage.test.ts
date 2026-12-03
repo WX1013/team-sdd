@@ -9,4 +9,9 @@ describe('Requirement coverage identifiers', () => {
     expect(coverageFindingIds(['订单导出-2.3', 'ORD_EXPORT_A'], '## Requirement Coverage\n\n- 编号：订单导出-2.3')).toEqual(['ORD_EXPORT_A']);
     expect(requirementIds('- REQ-001\n- BR-001')).toEqual(['REQ-001', 'BR-001']);
   });
+
+  it('combines explicit and legacy IDs without swallowing the next line', () => {
+    const markdown = '- 编号：REQ-001\n- REQ-002\n- 编号：\nThis is prose\n<!-- REQ-003 -->\n```text\nREQ-004\n```';
+    expect(requirementIds(markdown)).toEqual(['REQ-001', 'REQ-002']);
+  });
 });

@@ -13,7 +13,7 @@ description: 为已批准需求基线编写 Team SDD 技术方案。当 sdd-next
 
 1. 运行 `npx sdd agent context <Delivery ID> --json`，或在 MCP 已配置时调用 `sdd_get_context`。确认需求基线可用，只写入 Context 返回的设计产物路径。
 2. 在选择方案前检查当前仓库的代码、运行时约束与既有契约。用户或交付指定了参考项目时，阅读该项目的分层、响应封装、迁移、字典和数据分类做法。
-3. 动笔前读取 Skill 同目录的 `references/technical-design.md`。直接从 Team SDD 源仓库使用此 Skill 时，读取仓库根目录的 `templates/design/technical-design.md`。以模板作为评审内容清单，完成 Context 提供的全部设计章节。
+3. 动笔前读取 Skill 同目录的 `references/technical-design.md`。以模板作为评审内容清单，完成 Context 提供的全部设计章节。
    - 在 `System Boundary` 写需求文档链接、背景、目标和术语表。
    - 在 `Overall Architecture` 给出 Draw.io 模块关系图和 PlantUML 领域模型图，说明模块的依赖顺序，分别列出外部服务及其能力、推送数据及其归属。
    - 在 `Core Flow` 列出核心评审点并链接到对应模块。在 `Module Design` 逐个模块写设计思路、按需提供流程图或时序图、数据模型及接口清单。数据库模块附库表模型截图，图源和截图随 Delivery 存放，用相对路径引用。

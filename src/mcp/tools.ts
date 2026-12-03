@@ -22,7 +22,7 @@ export const verifyInputSchema = statusInputSchema;
 export const inspectInputSchema = statusInputSchema;
 export const doctorInputSchema = rootOnlyInputSchema;
 export const listInputSchema = rootOnlyInputSchema;
-export const approveInputSchema = statusInputSchema.extend({ artifact: z.enum(['requirement', 'design', 'spec']), approvedBy: z.string().min(1) }).strict();
+export const approveInputSchema = statusInputSchema.extend({ artifact: z.enum(['requirement', 'design', 'spec']), approvedBy: z.string().trim().min(1) }).strict();
 export const newInputSchema = z.object({
   root: rootSchema,
   id: deliveryIdSchema,
@@ -51,14 +51,14 @@ export const submitInputSchema = z.object({
   evidence: z.object({
     tests: z.array(z.string()).optional(), build: z.string().optional(), staticChecks: z.array(z.string()).optional(),
     integration: z.array(z.string()).optional(), regression: z.array(z.string()).optional(), deliveryAcceptance: z.array(z.string()).optional(),
-  }).optional(),
+  }).strict().optional(),
 }).strict();
 export const contextInputSchema = nextInputSchema;
 export const assessDesignInputSchema = statusInputSchema.extend({
   impacts: z.array(z.enum(designImpacts)), reason: z.string().min(1),
 }).strict();
 export const decideDesignInputSchema = statusInputSchema.extend({
-  required: z.boolean(), reason: z.string().min(1), approvedBy: z.string().min(1),
+  required: z.boolean(), reason: z.string().min(1), approvedBy: z.string().trim().min(1),
 }).strict();
 
 function parse<T>(schema: z.ZodType<T>, input: unknown): T | ToolResult<never> {
@@ -96,7 +96,7 @@ export function createToolHandlers() {
       const parsed = parse(verifyInputSchema, input); if ('ok' in parsed) return parsed;
       try {
         const data = await createSddService({ root: parsed.root }).verify({ deliveryId: parsed.deliveryId });
-        return data.ok ? { ok: true, data } : { ok: false, findings: data.findings };
+        return data.ok ? { ok: true, data } : { ok: false, data, findings: data.findings };
       } catch (error) { return toolError(error); }
     },
     async sdd_inspect(input: unknown): Promise<ToolResult<unknown>> {
@@ -149,7 +149,7 @@ export function createToolHandlers() {
       try {
         const { root, ...request } = parsed;
         const data = await createSddService({ root }).submitArtifact(request);
-        return data.accepted ? { ok: true, data } : { ok: false, findings: data.findings };
+        return data.accepted ? { ok: true, data } : { ok: false, data, findings: data.findings };
       } catch (error) { return toolError(error); }
     },
     async sdd_get_context(input: unknown): Promise<ToolResult<unknown>> {

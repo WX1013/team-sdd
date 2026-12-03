@@ -54,7 +54,7 @@ describe('Nexus publish package', () => {
       'plugins/team-sdd/skills/zbp-message-integration/SKILL.md',
       'plugins/team-sdd/skills/zbp-message-integration/references/send-contract.md',
       'plugins/team-sdd/skills/zbp-message-integration/references/verification.md',
-      'templates/design/technical-design.md',
+      'plugins/team-sdd/skills/technical-design/references/technical-design.md',
       'README.md',
       'package.json',
     ]));

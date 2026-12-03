@@ -21,7 +21,7 @@ async function createRoot(): Promise<string> {
   return root;
 }
 
-async function setupExecution(service: ReturnType<typeof createSddService>, root: string): Promise<void> {
+async function setupExecution(service: ReturnType<typeof createSddService>, root: string, { submit = true, secondSpec = false } = {}): Promise<void> {
   await service.createDelivery({ id: 'DLV-001', title: 'Records', type: 'FEATURE_CHANGE' });
   await service.selectExecution({ deliveryId: 'DLV-001', method: 'native', delegation: 'inline', selectedBy: 'developer' });
   await service.decideDesign({ deliveryId: 'DLV-001', required: false, reason: 'Small change', approvedBy: 'reviewer' });
@@ -33,8 +33,12 @@ async function setupExecution(service: ReturnType<typeof createSddService>, root
   await service.createSpecPack({ deliveryId: 'DLV-001', id: 'SP-001', title: 'Records', acceptanceCriteria: ['AC-001'] });
   const directory = specDirectory(root, 'DLV-001', 'SP-001');
   await writeFile(join(directory, 'spec.md'), validSpec);
+  if (secondSpec) {
+    await service.createSpecPack({ deliveryId: 'DLV-001', id: 'SP-002', title: 'More records', acceptanceCriteria: ['AC-001'] });
+    await writeFile(join(specDirectory(root, 'DLV-001', 'SP-002'), 'spec.md'), validSpec);
+  }
   await service.approve({ deliveryId: 'DLV-001', artifact: 'spec', approvedBy: 'wangxin' });
-  await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'spec', specId: 'SP-001' });
+  if (submit) await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'spec', specId: 'SP-001' });
 }
 
 afterEach(async () => {
@@ -42,6 +46,61 @@ afterEach(async () => {
 });
 
 describe('Spec execution submission', () => {
+  it('rejects invalid approvals and late Design changes before recording any state', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    const deliveryId = 'DLV-001';
+    await service.createDelivery({ id: deliveryId, title: 'Feature', type: 'FEATURE_CHANGE' });
+    const start = await service.events({ deliveryId });
+    await expect(service.approve({ deliveryId, artifact: 'check' as never, approvedBy: 'reviewer' })).rejects.toMatchObject({ code: 'APPROVAL_ARTIFACT_INVALID' });
+    await expect(service.approve({ deliveryId, artifact: 'requirement', approvedBy: ' ' })).rejects.toMatchObject({ code: 'APPROVER_REQUIRED' });
+    await expect(service.approve({ deliveryId, artifact: 'spec', approvedBy: 'reviewer' })).rejects.toMatchObject({ code: 'SPEC_PACK_MISSING' });
+    await expect(service.events({ deliveryId })).resolves.toEqual(start);
+    await service.decideDesign({ deliveryId, required: true, reason: 'Needs design', approvedBy: 'reviewer' });
+    await writeFile(requirementPath(root, deliveryId), '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved');
+    await service.approve({ deliveryId, artifact: 'requirement', approvedBy: 'reviewer' });
+    await service.submitArtifact({ deliveryId, kind: 'requirement' });
+    const design = await service.events({ deliveryId });
+    await expect(service.decideDesign({ deliveryId, required: false, reason: 'Too late', approvedBy: 'reviewer' })).rejects.toMatchObject({ code: 'DESIGN_DECISION_NOT_ALLOWED' });
+    await expect(service.events({ deliveryId })).resolves.toEqual(design);
+  });
+
+  it('rejects out-of-phase submissions without changing state or events', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await setupExecution(service, root, { submit: false });
+    const request = { deliveryId: 'DLV-001', specId: 'SP-001' } as const;
+    await writeFile(join(specDirectory(root, request.deliveryId, request.specId), 'plan.md'), validPlan);
+    const before = await service.events(request);
+    await expect(service.submitArtifact({ ...request, kind: 'plan' })).rejects.toMatchObject({ code: 'PLAN_SUBMISSION_NOT_ALLOWED' });
+    await expect(service.submitArtifact({ ...request, kind: 'check' })).rejects.toMatchObject({ code: 'CHECK_SUBMISSION_NOT_ALLOWED' });
+    await expect(service.events(request)).resolves.toEqual(before);
+    await expect(service.getStatus(request)).resolves.toMatchObject({ delivery: { state: 'SPEC', specs: [{ state: 'READY' }] } });
+  });
+
+  it('serializes simultaneous Spec Check submissions from independent services', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await setupExecution(service, root, { secondSpec: true });
+    const deliveryId = 'DLV-001';
+    const evidence = { tests: ['unit'], build: 'npm run build', staticChecks: ['npm run typecheck'] };
+    const specIds = ['SP-001', 'SP-002'] as const;
+    for (const specId of specIds) {
+      const directory = specDirectory(root, deliveryId, specId);
+      await writeFile(join(directory, 'plan.md'), validPlan);
+      await service.submitArtifact({ deliveryId, specId, kind: 'plan' });
+      await writeFile(join(directory, 'check.md'), validCheck.replaceAll('SP-001', specId));
+    }
+    const results = await Promise.all(specIds.map((specId) => createSddService({ root }).submitArtifact({ deliveryId, specId, kind: 'check', evidence })));
+    expect(results.every((result) => result.accepted)).toBe(true);
+    const { delivery } = await service.getStatus({ deliveryId });
+    expect(delivery.state).toBe('CHECK');
+    expect(delivery.specs.map(({ state }) => state)).toEqual(['DONE', 'DONE']);
+    const log = await service.events({ deliveryId });
+    expect(log.filter((event) => event.type === 'spec.reviewed')).toHaveLength(2);
+    expect(log.filter((event) => event.type === 'delivery.transitioned' && event.nextState === 'CHECK')).toHaveLength(1);
+  });
+
   it('moves a planned Spec Pack through CODE and DONE then enters Delivery CHECK', async () => {
     const root = await createRoot();
     const service = createSddService({ root });
@@ -64,9 +123,12 @@ describe('Spec execution submission', () => {
     const directory = specDirectory(root, 'DLV-001', 'SP-001');
     await writeFile(join(directory, 'plan.md'), validPlan);
     await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'plan', specId: 'SP-001' });
+    const request = { deliveryId: 'DLV-001', kind: 'check', specId: 'SP-001' } as const;
+    const submittedBefore = (await service.events(request)).filter((event) => event.type === 'artifact.submitted');
+    await expect(service.submitArtifact(request)).resolves.toMatchObject({ accepted: false, findings: expect.arrayContaining([expect.objectContaining({ code: 'CHECK_ARTIFACT_MISSING' })]) });
     await writeFile(join(directory, 'check.md'), validCheck);
 
-    await expect(service.submitArtifact({ deliveryId: 'DLV-001', kind: 'check', specId: 'SP-001', evidence: { tests: [], build: '', staticChecks: [] } })).resolves.toMatchObject({
+    await expect(service.submitArtifact({ deliveryId: 'DLV-001', kind: 'check', specId: 'SP-001', evidence: { tests: ['FAIL'], build: '  ', staticChecks: [''] } })).resolves.toMatchObject({
       accepted: false,
       advanced: false,
       specState: 'CODE',
@@ -77,6 +139,7 @@ describe('Spec execution submission', () => {
     expect(failedCheck).toMatchObject({ type: 'check.failed', metadata: { specId: 'SP-001' } });
     expect(failedCheck?.metadata).not.toHaveProperty('previousState');
     expect(failedCheck?.metadata).not.toHaveProperty('nextState');
+    expect((await service.events(request)).filter((event) => event.type === 'artifact.submitted')).toEqual(submittedBefore);
   });
 
   it('rejects Delivery Check without PASS evidence or completed Spec Packs', async () => {
@@ -142,5 +205,10 @@ describe('Spec execution submission', () => {
     const deliveryCheckIndex = events.findIndex((event) => event.type === 'delivery.transitioned' && event.previousState === 'EXECUTION' && event.nextState === 'CHECK');
     expect(deliveryCheckIndex).toBeGreaterThan(specDoneIndex);
     await expect(service.verifyRepository({ mode: 'ci' })).resolves.toEqual({ ok: true, findings: [] });
+    await expect(service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'reviewer' })).rejects.toMatchObject({ code: 'APPROVAL_NOT_ALLOWED' });
+    await writeFile(join(root, 'sdd/deliveries/DLV-001/check.md'), '# Changed after completion');
+    await expect(service.verifyRepository({ mode: 'hook' })).resolves.toMatchObject({
+      ok: false, findings: expect.arrayContaining([expect.objectContaining({ code: 'DELIVERY_CHECK_RECORD_STALE' })]),
+    });
   }, 20000);
 });

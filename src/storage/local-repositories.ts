@@ -5,6 +5,8 @@ import { z } from 'zod';
 import { DomainError } from '../domain/errors.js';
 import { executionMethods, executionDelegations, parseDeliveryId, type DeliveryId, type DeliveryMetadata, type WorkflowEvent } from '../domain/types.js';
 import type { DeliveryRepository, EventRepository } from './ports.js';
+import { replaceTextFile } from './atomic-write.js';
+import { assertProjectPath } from './project-paths.js';
 
 const deliveryStateSchema = z.enum(['REQUIREMENT', 'DESIGN', 'SPEC', 'EXECUTION', 'CHECK', 'DONE']);
 const specStateSchema = z.enum(['READY', 'PLAN', 'CODE', 'CHECK', 'DONE']);
@@ -50,8 +52,14 @@ const workflowEventSchema = z.object({
   metadata: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
+function serializeDelivery(delivery: DeliveryMetadata): string {
+  const validated = deliveryMetadataSchema.safeParse(delivery);
+  if (!validated.success) throw new DomainError('INVALID_DELIVERY_METADATA', `Invalid delivery metadata: ${validated.error.issues[0]?.message}`);
+  return stringify(delivery);
+}
+
 function deliveryPath(root: string, id: DeliveryId): string {
-  return join(root, 'sdd', 'deliveries', id, 'delivery.yaml');
+  return join(root, 'sdd', 'deliveries', parseDeliveryId(id), 'delivery.yaml');
 }
 
 export class LocalDeliveryRepository implements DeliveryRepository {
@@ -59,9 +67,11 @@ export class LocalDeliveryRepository implements DeliveryRepository {
 
   async create(delivery: DeliveryMetadata): Promise<void> {
     const path = deliveryPath(this.root, delivery.id);
+    await assertProjectPath(this.root, path, 'file');
     await mkdir(join(path, '..'), { recursive: true });
+    await assertProjectPath(this.root, path, 'file');
     try {
-      await writeFile(path, stringify(delivery), { encoding: 'utf8', flag: 'wx' });
+      await writeFile(path, serializeDelivery(delivery), { encoding: 'utf8', flag: 'wx' });
     } catch (error: unknown) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
         throw new DomainError('DELIVERY_ALREADY_EXISTS', `Delivery already exists: ${delivery.id}`);
@@ -71,9 +81,11 @@ export class LocalDeliveryRepository implements DeliveryRepository {
   }
 
   async read(id: DeliveryId): Promise<DeliveryMetadata> {
+    const path = deliveryPath(this.root, id);
+    await assertProjectPath(this.root, path, 'file');
     let raw: unknown;
     try {
-      raw = parse(await readFile(deliveryPath(this.root, id), 'utf8'));
+      raw = parse(await readFile(path, 'utf8'));
     } catch (error) {
       throw new DomainError('INVALID_DELIVERY_METADATA', `Unable to read delivery metadata for ${id}: ${String(error)}`);
     }
@@ -92,7 +104,8 @@ export class LocalDeliveryRepository implements DeliveryRepository {
 
   async listIds(): Promise<DeliveryId[]> {
     const directory = join(this.root, 'sdd', 'deliveries');
-    let entries: Array<{ isDirectory(): boolean; name: string }>;
+    await assertProjectPath(this.root, directory, 'directory');
+    let entries: Array<{ isDirectory(): boolean; isSymbolicLink(): boolean; name: string }>;
     try {
       entries = await readdir(directory, { withFileTypes: true });
     } catch (error: unknown) {
@@ -100,15 +113,17 @@ export class LocalDeliveryRepository implements DeliveryRepository {
       throw error;
     }
     return entries
-      .filter((entry) => entry.isDirectory())
+      .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
       .map((entry) => parseDeliveryId(entry.name))
       .sort();
   }
 
   async save(delivery: DeliveryMetadata): Promise<void> {
     const path = deliveryPath(this.root, delivery.id);
+    await assertProjectPath(this.root, path, 'file');
     await mkdir(join(path, '..'), { recursive: true });
-    await writeFile(path, stringify(delivery), 'utf8');
+    await assertProjectPath(this.root, path, 'file');
+    await replaceTextFile(path, serializeDelivery(delivery));
   }
 }
 
@@ -116,13 +131,26 @@ export class LocalEventRepository implements EventRepository {
   constructor(private readonly root: string) {}
 
   async append(event: WorkflowEvent): Promise<void> {
-    const directory = join(this.root, '.sdd', 'events');
-    await mkdir(directory, { recursive: true });
-    await appendFile(join(directory, `${event.deliveryId}.jsonl`), `${JSON.stringify(event)}\n`, 'utf8');
+    return this.appendMany(event.deliveryId, [event]);
+  }
+
+  async appendMany(deliveryId: DeliveryId, events: readonly WorkflowEvent[]): Promise<void> {
+    const path = join(this.root, '.sdd', 'events', `${parseDeliveryId(deliveryId)}.jsonl`);
+    const rows = events.map((event) => {
+      if (event.deliveryId !== deliveryId || !workflowEventSchema.safeParse(event).success) {
+        throw new DomainError('INVALID_EVENT_LOG', 'Cannot append an invalid workflow event.');
+      }
+      return `${JSON.stringify(event)}\n`;
+    }).join('');
+    await assertProjectPath(this.root, path, 'file');
+    await mkdir(join(path, '..'), { recursive: true });
+    await assertProjectPath(this.root, path, 'file');
+    await appendFile(path, rows, 'utf8');
   }
 
   async read(deliveryId: DeliveryId): Promise<WorkflowEvent[]> {
-    const path = join(this.root, '.sdd', 'events', `${deliveryId}.jsonl`);
+    const path = join(this.root, '.sdd', 'events', `${parseDeliveryId(deliveryId)}.jsonl`);
+    await assertProjectPath(this.root, path, 'file');
     let content: string;
     try {
       content = await readFile(path, 'utf8');

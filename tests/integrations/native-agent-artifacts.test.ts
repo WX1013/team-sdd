@@ -39,7 +39,7 @@ describe('Team SDD project Agent templates', () => {
   });
 
   it.each(Object.entries(codeBuddyTools))(
-    '%s uses only its governed CodeBuddy MCP tool',
+    '%s declares its governed CodeBuddy tool and required support tools',
     async (action, tool) => {
       const command = await readFile(codeBuddyCommand(action), 'utf8');
 
@@ -47,8 +47,14 @@ describe('Team SDD project Agent templates', () => {
       expect(command).toContain('argument-hint:');
       expect(command).toContain(`mcp__team-sdd__${tool}`);
       expect(command).toContain('disable-model-invocation: true');
-      expect(command).toContain(`mcp__team-sdd__${tool}`);
-      expect(command).not.toContain('Bash');
+      if (action === 'next') {
+        const tools = command.split('\n').find((line) => line.startsWith('allowed-tools:')) ?? '';
+        for (const required of ['Read', 'Write', 'Bash', 'sdd_next', 'sdd_submit_artifact', 'sdd_select_execution']) {
+          expect(tools).toContain(required);
+        }
+      } else {
+        expect(command).not.toContain('Bash');
+      }
     },
   );
 
@@ -85,7 +91,7 @@ describe('Team SDD project Agent templates', () => {
     expect(command).toContain('$3');
   });
 
-  it('documents templates as the only project Agent adapter authority', async () => {
+  it('documents distinct sources for host templates and shared Skills', async () => {
     const [readme, maintainers, integrations] = await Promise.all([
       readFile('README.md', 'utf8'),
       readFile('MAINTAINERS.md', 'utf8'),
@@ -94,9 +100,9 @@ describe('Team SDD project Agent templates', () => {
 
     expect(readme).not.toContain('integrations/claude-code');
     expect(readme).not.toContain('integrations/codebuddy');
-    expect(maintainers).toContain('`templates/` 是唯一的项目级 Agent 安装权威源');
+    expect(maintainers).toContain('`templates/` 维护宿主适配模板');
     expect(maintainers).toContain('`integrations/` 只保留源码调试说明');
-    expect(maintainers).toContain('`plugins/team-sdd/` 只保留 Codex Logical Skills');
+    expect(maintainers).toContain('`plugins/team-sdd/skills/` 维护共享 Skill 及参考资料');
     expect(integrations).toContain('`../templates/`');
   });
 

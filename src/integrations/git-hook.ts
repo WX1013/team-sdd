@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { chmod, lstat, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, chmod, lstat, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { AuditFinding, AuditResult } from '../audit/types.js';
@@ -74,50 +75,64 @@ async function assertGitHookPathSafe(root: string): Promise<void> {
   }
 }
 
-async function existingEffectiveHookPath(root: string): Promise<string | undefined> {
-  let configuredPath: string | undefined;
+type EffectiveHook = { target: string; managed: boolean; conflict?: string };
+
+async function inspectEffectiveHook(root: string): Promise<EffectiveHook> {
+  const { stdout } = await execFileAsync('git', ['rev-parse', '--git-path', 'hooks/pre-commit'], { cwd: root });
+  const target = resolve(root, stdout.trimEnd());
+  if (target === resolve(root, '.githooks/pre-commit')) return { target, managed: true };
+
+  // Respect all config scopes (including global, worktree and environment). An explicitly
+  // configured directory is policy even if its pre-commit file has not been provisioned.
   try {
-    configuredPath = (await execFileAsync('git', ['config', '--local', '--get', 'core.hooksPath'], { cwd: root })).stdout.trim();
+    await execFileAsync('git', ['config', '--get', 'core.hooksPath'], { cwd: root });
+    return { target, managed: false, conflict: `Git is configured to use another Hook path: ${target}` };
   } catch (error) {
     if (errorCode(error) !== 1) throw error;
   }
-  const hooksDirectory = configuredPath ? resolve(root, configuredPath) : join(root, '.git', 'hooks');
-  if (hooksDirectory === resolve(root, '.githooks')) return undefined;
-  const hookPath = join(hooksDirectory, 'pre-commit');
   try {
-    await lstat(hookPath);
-    return hookPath;
+    await lstat(target);
+    return { target, managed: false, conflict: `Existing effective pre-commit Hook would be disabled: ${target}` };
   } catch (error) {
-    if (errorCode(error) === 'ENOENT') return undefined;
+    if (errorCode(error) === 'ENOENT') return { target, managed: false };
     throw error;
   }
 }
 
-async function assertExistingEffectiveHookPreserved(root: string): Promise<void> {
-  const hookPath = await existingEffectiveHookPath(root);
-  if (hookPath) {
-    throw new DomainError('GIT_HOOK_CONFLICT', `Existing effective pre-commit Hook would be disabled: ${hookPath}`);
-  }
+function isOwnedHook(content: string): boolean {
+  return content.replaceAll('\r\n', '\n') === gitHookContract;
+}
+
+async function isExecutable(path: string): Promise<boolean> {
+  if (process.platform === 'win32') return true;
+  return access(path, constants.X_OK).then(() => true, () => false);
 }
 
 export async function installGitHook(root: string): Promise<void> {
   await assertGitProjectRoot(root);
   await assertGitHookPathSafe(root);
-  await assertExistingEffectiveHookPreserved(root);
+  const effective = await inspectEffectiveHook(root);
+  if (effective.conflict) throw new DomainError('GIT_HOOK_CONFLICT', effective.conflict);
   const directory = join(root, '.githooks');
   const hookPath = join(directory, 'pre-commit');
+  let content: string | undefined;
   try {
-    const content = await readFile(hookPath, 'utf8');
-    if (content !== gitHookContract) {
-      throw new DomainError('GIT_HOOK_CONFLICT', `Existing pre-commit Hook is not owned by Team SDD: ${hookPath}`);
-    }
+    content = await readFile(hookPath, 'utf8');
+    if (!isOwnedHook(content)) throw new DomainError('GIT_HOOK_CONFLICT', `Existing pre-commit Hook is not owned by Team SDD: ${hookPath}`);
   } catch (error) {
     if (errorCode(error) !== 'ENOENT') throw error;
   }
   await mkdir(directory, { recursive: true, mode: 0o755 });
-  await chmod(directory, 0o755);
-  await writeFile(hookPath, gitHookContract, { encoding: 'utf8', mode: 0o755 });
-  await chmod(hookPath, 0o755);
+  if (content === undefined) {
+    await writeFile(hookPath, gitHookContract, { encoding: 'utf8', mode: 0o755, flag: 'wx' });
+  } else if (content !== gitHookContract) {
+    await writeFile(hookPath, gitHookContract, 'utf8');
+  }
+  if (!await isExecutable(hookPath)) {
+    const { mode } = await stat(hookPath);
+    await chmod(hookPath, (mode & 0o777) | 0o100);
+  }
+  if (effective.managed) return;
   try {
     await execFileAsync('git', ['config', '--local', 'core.hooksPath', '.githooks'], { cwd: root });
   } catch (error) {
@@ -151,38 +166,29 @@ export async function inspectGitHook(root: string): Promise<AuditResult> {
   }
 
   const findings: AuditFinding[] = [];
+  let effective: EffectiveHook | undefined;
   try {
-    const effectiveHookPath = await existingEffectiveHookPath(root);
-    if (effectiveHookPath) {
-      findings.push(finding(
-        'GIT_HOOK_CONFLICT',
-        `Existing effective pre-commit Hook would be disabled: ${effectiveHookPath}`,
-        effectiveHookPath,
-        'Keep the existing Hook or manually replace it with the Team SDD Hook contract.',
-      ));
+    effective = await inspectEffectiveHook(root);
+    if (effective.conflict) {
+      findings.push(finding('GIT_HOOK_CONFLICT', effective.conflict, effective.target, 'Preserve the configured Hook path and integrate Team SDD verification into the existing Hook.'));
     }
   } catch (error) {
-    findings.push(finding(
-      'GIT_CONFIG_UNREADABLE',
-      `Unable to inspect the effective Git Hook path: ${errorMessage(error)}`,
-      '.git/config',
-      'Restore the local Git configuration and rerun Team SDD diagnostics.',
-    ));
+    findings.push(finding('GIT_CONFIG_UNREADABLE', `Unable to inspect the effective Git Hook path: ${errorMessage(error)}`, '.git/config', 'Restore readable Git configuration and rerun Team SDD diagnostics.'));
   }
   const hookPath = join(root, '.githooks', 'pre-commit');
   try {
-    const [content, metadata] = await Promise.all([readFile(hookPath, 'utf8'), stat(hookPath)]);
-    if (content !== gitHookContract) {
+    const content = await readFile(hookPath, 'utf8');
+    if (!isOwnedHook(content)) {
       findings.push(finding(
         'GIT_HOOK_CONFLICT',
         'The existing pre-commit Hook is not owned by Team SDD and will not be replaced automatically.',
         '.githooks/pre-commit',
         'Keep the custom Hook or replace it manually with the Team SDD Hook contract.',
       ));
-    } else if (process.platform !== 'win32' && (metadata.mode & 0o777) !== 0o755) {
+    } else if (content !== gitHookContract || !await isExecutable(hookPath)) {
       findings.push(finding(
         'GIT_HOOK_INVALID',
-        'The Team SDD pre-commit Hook is not executable with mode 0755.',
+        'The Team SDD pre-commit Hook must be executable and use LF line endings.',
         '.githooks/pre-commit',
         'Run doctor with fix enabled to reinstall the Team SDD Hook.',
       ));
@@ -205,26 +211,8 @@ export async function inspectGitHook(root: string): Promise<AuditResult> {
     }
   }
 
-  let hooksPath: string | undefined;
-  try {
-    hooksPath = (await execFileAsync('git', ['config', '--local', '--get', 'core.hooksPath'], { cwd: root })).stdout.trim();
-  } catch (error) {
-    if (errorCode(error) !== 1) {
-      findings.push(finding(
-        'GIT_CONFIG_UNREADABLE',
-        `Unable to inspect the local Git Hook path: ${errorMessage(error)}`,
-        '.git/config',
-        'Restore the local Git configuration and rerun Team SDD diagnostics.',
-      ));
-    }
-  }
-  if (hooksPath !== '.githooks') {
-    findings.push(finding(
-      'GIT_HOOKS_PATH_INVALID',
-      'The local Git core.hooksPath is not configured for Team SDD.',
-      '.git/config',
-      'Run doctor with fix enabled to configure core.hooksPath as .githooks.',
-    ));
+  if (effective && !effective.managed && !effective.conflict) {
+    findings.push(finding('GIT_HOOKS_PATH_INVALID', 'The effective Git core.hooksPath is not configured for Team SDD.', '.git/config', 'Run doctor with fix enabled to configure core.hooksPath as .githooks.'));
   }
 
   return findings.length === 0 ? { ok: true, findings: [] } : { ok: false, findings };

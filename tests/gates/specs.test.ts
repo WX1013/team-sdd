@@ -45,7 +45,11 @@ describe('Spec Gates', () => {
     await writeSpec(root, 'SP-001', requiredSpec('- SP-002'));
     await writeSpec(root, 'SP-002', requiredSpec('- SP-001'));
 
-    const result = await evaluateSpecGate({ delivery, artifacts: new ArtifactStore(root) });
+    const cyclic = { ...delivery, specs: [
+      { ...delivery.specs[0]!, dependencies: ['SP-002' as const] },
+      { ...delivery.specs[1]!, dependencies: ['SP-001' as const] },
+    ] };
+    const result = await evaluateSpecGate({ delivery: cyclic, artifacts: new ArtifactStore(root) });
 
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error('Expected Spec Gate to be blocked');
@@ -67,12 +71,14 @@ describe('Spec Gates', () => {
 
   it('requires Test, Implementation, and Verification in every Plan task and completed dependencies', async () => {
     const root = await createRoot();
-    await writeSpec(root, 'SP-001', requiredSpec('SP-002'));
+    await writeSpec(root, 'SP-001', requiredSpec('None'));
+    const dependent = { ...delivery, specs: [{ ...delivery.specs[0]!, dependencies: ['SP-002' as const] }, delivery.specs[1]!] };
     await writeFile(join(specDirectory(root, 'DLV-001', 'SP-001'), 'plan.md'), '# Plan\n\n### Task 1: Records\n\nCovers AC-001\n\n#### Test\n\n- [ ] test\n\n#### Verification\n\n- [ ] verify');
-    const result = await evaluatePlanGate({ delivery, specId: 'SP-001', artifacts: new ArtifactStore(root) });
+    const result = await evaluatePlanGate({ delivery: dependent, specId: 'SP-001', artifacts: new ArtifactStore(root) });
     expect(result).toMatchObject({ ok: false, findings: expect.arrayContaining([
       expect.objectContaining({ code: 'PLAN_TASK_IMPLEMENTATION_MISSING' }),
       expect.objectContaining({ code: 'PLAN_DEPENDENCY_NOT_DONE' }),
+      expect.objectContaining({ code: 'SPEC_DEPENDENCIES_MISMATCH' }),
     ]) });
   });
 
@@ -133,8 +139,8 @@ describe('Spec Gates', () => {
     const completed: DeliveryMetadata = { ...delivery, state: 'CHECK', specs: [] };
     const path = artifacts.path({ deliveryId: completed.id, kind: 'check' });
     await mkdir(join(path, '..'), { recursive: true });
-    const writeCheck = (integration: string) => writeFile(path, [
-      '# Delivery Check', 'Requirement Coverage: 100%', '',
+    const writeCheck = (integration: string, summary = '') => writeFile(path, [
+      '# Delivery Check', 'Requirement Coverage: 100%', summary, '',
       '## Integration Verification', integration, '',
       '## Regression Verification', 'Regression: PASS', '',
       '## Delivery Level Acceptance', 'Delivery Level Acceptance: PASS',
@@ -167,6 +173,10 @@ describe('Spec Gates', () => {
     await expect(evaluateDeliveryCheckGate({
       ...input, evidence: { integration: ['Result: FAIL', 'PASS'] },
     })).resolves.toMatchObject(missingIntegration);
+    await writeCheck('Integration: PASS', 'Integration FAIL');
+    await expect(evaluateDeliveryCheckGate(input)).resolves.toMatchObject(missingIntegration);
+    await writeCheck('- Evidence summary:\n  - Checks:\n    - Integration: PASS');
+    await expect(evaluateDeliveryCheckGate(input)).resolves.toEqual({ ok: true });
   });
 
   it('rejects an unfilled Plan template and accepts a Check template once placeholders are replaced with PASS values', async () => {
@@ -189,6 +199,13 @@ describe('Spec Gates', () => {
       approvedAt: new Date().toISOString(),
     };
 
+    for (const empty of ['', '   \n']) {
+      await writeFile(artifacts.path({ deliveryId: approvedDelivery.id, specId: 'SP-001', kind: 'plan' }), empty);
+      await expect(evaluatePlanGate({ delivery: approvedDelivery, specId: 'SP-001', artifacts })).resolves.toMatchObject({
+        ok: false, findings: [expect.objectContaining({ code: 'PLAN_CONTENT_INVALID' })],
+      });
+    }
+
     const blankPlan = renderArtifactTemplate({
       kind: 'plan',
       delivery: approvedDelivery,
@@ -204,6 +221,14 @@ describe('Spec Gates', () => {
     const filledPlan = blankPlan.replaceAll(/\[\[SDD_TEMPLATE:[^\]]+\]\]/g, 'Verify Promise<void> and UI提示 <请说明原因> cleanly.');
     await writeFile(join(specDirectory(root, 'DLV-001', 'SP-001'), 'plan.md'), filledPlan);
     await expect(evaluatePlanGate({ delivery: approvedDelivery, specId: 'SP-001', artifacts })).resolves.toEqual({ ok: true });
+    const planRef = { deliveryId: approvedDelivery.id, specId: 'SP-001', kind: 'plan' } as const;
+    await writeFile(artifacts.path(planRef), `<!--\n${filledPlan}\n-->`);
+    await expect(evaluatePlanGate({ delivery: approvedDelivery, specId: 'SP-001', artifacts })).resolves.toMatchObject({ ok: false });
+    const splitTask = filledPlan.replace('#### Verification', '### Notes\n\n#### Verification');
+    await writeFile(artifacts.path(planRef), splitTask);
+    await expect(evaluatePlanGate({ delivery: approvedDelivery, specId: 'SP-001', artifacts })).resolves.toMatchObject({
+      ok: false, findings: expect.arrayContaining([expect.objectContaining({ code: 'PLAN_TASK_VERIFICATION_MISSING' })]),
+    });
 
     // Deleting placeholder lines without writing real steps must still fail Plan Gate.
     const strippedPlan = blankPlan.replaceAll(/- \[\[SDD_TEMPLATE:[^\]]+\]\]/g, '');
@@ -379,8 +404,26 @@ describe('Spec Gates', () => {
       .replace('<修复后的复审经过，或说明无阻塞修复>', 'No blocking fixes')
       .replace('<最后一次实际执行的验证命令>', 'npm test')
       .replace('<ISO-8601 执行时间>', '2026-12-02T16:00:00Z')
-      .replace('<运行完成后填写真实结论>', 'PASS');
+      .replace('<运行完成后填写真实结论>', 'PASS')
+      .replaceAll(/<(?:说明本 Spec|说明接口或|仅当 AC)[^>\n]*>/g, 'No external integration applies.');
     await writeFile(join(specDirectory(root, 'DLV-001', 'SP-001'), 'check.md'), filledCheck);
     await expect(evaluateCheckGate({ delivery: approvedDelivery, specId: 'SP-001', artifacts })).resolves.toEqual({ ok: true });
+    const checkRef = { deliveryId: approvedDelivery.id, specId: 'SP-001', kind: 'check' } as const;
+    const passed = await artifacts.read(checkRef);
+    for (const [heading, line, code] of [
+      ['Automated Verification', 'Tests: FAILED (latest run)', 'CHECK_EVIDENCE_MISSING'],
+      ['Acceptance Criteria', '- AC-001 FAIL', 'CHECK_AC_UNCOVERED'],
+      ['Fresh Verification Evidence', '- Result: FAIL', 'CHECK_FRESH_EVIDENCE_MISSING'],
+      ['Independent Review', 'Result: FAIL', 'CHECK_INDEPENDENT_REVIEW_MISSING'],
+    ]) {
+      await writeFile(artifacts.path(checkRef), passed.replace(`## ${heading}\n`, `## ${heading}\n${line}\n`));
+      await expect(evaluateCheckGate({ delivery: approvedDelivery, specId: 'SP-001', artifacts })).resolves.toMatchObject({
+        ok: false, findings: expect.arrayContaining([expect.objectContaining({ code })]),
+      });
+    }
+    await writeFile(artifacts.path(checkRef), `${passed}\n## Independent Review\nResult: FAIL\n`);
+    await expect(evaluateCheckGate({ delivery: approvedDelivery, specId: 'SP-001', artifacts })).resolves.toMatchObject({
+      ok: false, findings: expect.arrayContaining([expect.objectContaining({ code: 'CHECK_INDEPENDENT_REVIEW_MISSING' })]),
+    });
   });
 });

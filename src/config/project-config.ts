@@ -1,3 +1,4 @@
+import { replaceTextFile } from '../storage/atomic-write.js';
 import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
@@ -162,7 +163,7 @@ const rawProjectConfigSchema = z.object({
 const projectConfigSchema = z.preprocess((raw) => {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return raw;
   const input = raw as Record<string, unknown>;
-  if (!('logical_skills' in input)) return raw;
+  if (!('logical_skills' in input) || 'logicalSkills' in input) return raw;
 
   const { logical_skills: logicalSkills, ...rest } = input;
   return { ...rest, logicalSkills };
@@ -234,5 +235,9 @@ export async function writeProjectConfig(root: string, config: ProjectConfig, fl
   const document = logicalSkills === undefined
     ? base
     : { ...base, logical_skills: logicalSkills };
-  await writeFile(configPath(root), stringify(document), { encoding: 'utf8', flag });
+  const validated = projectConfigSchema.safeParse(document);
+  if (!validated.success) throw new DomainError('INVALID_PROJECT_CONFIG', `Invalid project configuration: ${validated.error.issues[0]?.message}`);
+  const text = stringify(document);
+  if (flag === 'w') await replaceTextFile(configPath(root), text);
+  else await writeFile(configPath(root), text, { encoding: 'utf8', flag });
 }

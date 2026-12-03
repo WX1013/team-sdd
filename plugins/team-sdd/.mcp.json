@@ -3,7 +3,8 @@
     "team-sdd": {
       "command": "node",
       "args": ["./bin/mcp-server.mjs"],
-      "cwd": "."
+      "cwd": ".",
+      "env_vars": ["SDD_PROJECT_DIR"]
     }
   }
 }

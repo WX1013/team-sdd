@@ -43,11 +43,8 @@ it('records a human Delivery choice once and resolves it above changed project d
 it('records at most one execution selection across concurrent services', async () => {
   const { root, service } = await setup();
   const choice = { deliveryId: 'DLV-001', method: 'native', delegation: 'inline', selectedBy: 'developer' } as const;
-  const calls = await Promise.allSettled([service.selectExecution(choice), createSddService({ root }).selectExecution(choice)]);
-  expect(calls.some(result => result.status === 'fulfilled')).toBe(true);
-  for (const result of calls) {
-    if (result.status === 'rejected') expect(result.reason).toMatchObject({ code: 'EXECUTION_SELECTION_IN_PROGRESS' });
-  }
+  await expect(Promise.all([service.selectExecution(choice), createSddService({ root }).selectExecution(choice)]))
+    .resolves.toEqual([{ ok: true }, { ok: true }]);
   await expect(service.selectExecution(choice)).resolves.toEqual({ ok: true });
   expect((await service.events({ deliveryId: choice.deliveryId })).filter(event => event.type === 'execution.selected')).toHaveLength(1);
 });

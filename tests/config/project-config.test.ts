@@ -109,6 +109,17 @@ describe('project configuration and repository enumeration', () => {
     expect((await readProjectConfig(root)).checks.test).toEqual(['./gradlew', 'test']);
   });
 
+  it('rejects conflicting logical Skill aliases and invalid writes without replacing the config', async () => {
+    const root = await createRoot();
+    await writeProjectConfig(root, defaultProjectConfig);
+    const path = join(root, '.sdd/config.yaml');
+    const original = await readFile(path, 'utf8');
+    await expect(writeProjectConfig(root, { ...defaultProjectConfig, version: 2 as never })).rejects.toMatchObject({ code: 'INVALID_PROJECT_CONFIG' });
+    await expect(readFile(path, 'utf8')).resolves.toBe(original);
+    await writeFile(path, `${original}logicalSkills: {}\nlogical_skills: {}\n`);
+    await expect(readProjectConfig(root)).rejects.toMatchObject({ code: 'INVALID_PROJECT_CONFIG' });
+  });
+
   it('reads a strict snake_case logical_skills override from project configuration', async () => {
     const root = await createRoot();
     await mkdir(join(root, '.sdd'), { recursive: true });
@@ -247,7 +258,7 @@ describe('project configuration and repository enumeration', () => {
     await mkdir(deliveryParent, { recursive: true });
     await writeFile(join(deliveryParent, 'deliveries'), 'not a directory');
 
-    await expect(new LocalDeliveryRepository(root).listIds()).rejects.toMatchObject({ code: 'ENOTDIR' });
+    await expect(new LocalDeliveryRepository(root).listIds()).rejects.toMatchObject({ code: 'PROJECT_PATH_UNSAFE' });
   });
 
   it('rejects malformed JSONL workflow event rows', async () => {

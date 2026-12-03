@@ -25,9 +25,9 @@ NPM_CONFIG_CACHE=/private/tmp/zbp-sdd-npm-cache npm run pack:check
 
 - Core 是唯一的状态、审批、事件和 Gate 权威；Agent 只能通过 MCP/CLI 的审批或提交接口推进状态。
 - `src/runtime/` 负责 Logical Skill、Provider、能力和执行策略解析；不得在 Workflow 中按 Claude、Codex 或 CodeBuddy 分支。
-- `templates/` 是唯一的项目级 Agent 安装权威源，也是 npm 包发布的适配内容。
+- `templates/` 维护宿主适配模板；`plugins/team-sdd/skills/` 维护共享 Skill 及参考资料。npm 包同时发布这两处，项目安装器从原件生成项目内副本。
 - `integrations/` 只保留源码调试说明，不得添加命令、Skill、插件 manifest 或 MCP 配置副本。
-- `plugins/team-sdd/` 只保留 Codex Logical Skills；不得作为 npm 项目安装模板使用。
+- `plugins/team-sdd/` 同时提供 Claude Code 和 Codex 的独立插件入口；共享 Skill 的参考资料须随插件一起交付。
 - 改动行为时遵循 TDD：先新增失败测试，再做最小实现，最后运行聚焦与全量验证。
 - 修改 Agent 安装逻辑时，必须保留用户已有的非 `team-sdd` `.mcp.json` 条目，并拒绝覆盖已自定义的受管文件。
 

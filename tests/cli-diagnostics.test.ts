@@ -230,6 +230,7 @@ describe('diagnostic CLI commands', () => {
 
   it('previews constrained repair by default and creates reported directories only with --apply', async () => {
     const root = await createRoot();
+    await createSddService({ root }).createDelivery({ id: 'DLV-001', type: 'APPLICATION_INIT', title: 'Existing' });
 
     const preview = await runCli(['repair', 'DLV-001'], root);
     expect(preview.exitCode).toBe(0);
@@ -241,17 +242,26 @@ describe('diagnostic CLI commands', () => {
     expect(applied.exitCode).toBe(0);
     expect(applied.stdout).toContain('Repair applied: DLV-001');
     await expect(access(join(root, 'sdd/deliveries/DLV-001/specs'))).resolves.toBeUndefined();
-    await expect(access(join(root, 'sdd/deliveries/DLV-001/delivery.yaml'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(access(join(root, 'sdd/deliveries/DLV-001/delivery.yaml'))).resolves.toBeUndefined();
   });
 
   it('accepts --dry-run as the explicit non-mutating repair preview', async () => {
     const root = await createRoot();
+    await createSddService({ root }).createDelivery({ id: 'DLV-001', type: 'APPLICATION_INIT', title: 'Existing' });
 
     const result = await runCli(['repair', 'DLV-001', '--dry-run'], root);
 
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('Repair preview: DLV-001');
     await expect(access(join(root, 'sdd/deliveries/DLV-001/specs'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('rejects an unknown Delivery without creating derived directories', async () => {
+    const root = await createRoot();
+    const result = await runCli(['repair', 'DLV-404', '--apply'], root);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('Unable to read delivery metadata');
+    await expect(access(join(root, 'sdd'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('rejects mutually exclusive repair --apply and --dry-run without writes', async () => {

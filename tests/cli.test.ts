@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -19,6 +19,21 @@ afterEach(async () => {
 });
 
 describe('sdd CLI', () => {
+  it.each([[], ['agents']].map((prefix) => ({ prefix })))('prints help without an error exit ($prefix)', async ({ prefix }) => {
+    const result = await runCli([...prefix, '--help'], await createRoot());
+    expect(result).toMatchObject({ exitCode: 0, stderr: '', stdout: expect.stringContaining('Usage:') });
+  });
+
+  it('rejects invalid Delivery types without consuming the ID or writing events', async () => {
+    const root = await createRoot();
+    const args = ['new', 'DLV-001', '--title', 'Records', '--type'];
+    expect(await runCli([...args, 'FEATUER_CHANGE'], root)).toMatchObject({
+      exitCode: 1, stderr: expect.stringContaining('Delivery type must be'),
+    });
+    await expect(readFile(join(root, '.sdd/events/DLV-001.jsonl'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await runCli([...args, 'FEATURE_CHANGE'], root)).toMatchObject({ exitCode: 0 });
+  });
+
   it('creates and reports a Delivery through the CLI', async () => {
     const root = await createRoot();
     const created = await runCli(['new', 'DLV-001', '--title', 'Student records', '--type', 'APPLICATION_INIT'], root);
@@ -54,11 +69,11 @@ describe('sdd CLI', () => {
     await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'requirement' });
 
     const created = await runCli(['spec', 'create', 'DLV-001', 'SP-001', '--title', 'Records'], root);
-    const submitted = await runCli(['submit', 'DLV-001', 'plan', '--spec', 'SP-001'], root);
+    const submitted = await runCli(['submit', 'DLV-001', 'spec', '--spec', 'SP-001'], root);
 
     expect(created.exitCode).toBe(0);
     expect(submitted.exitCode).toBe(2);
-    expect(submitted.stderr).toContain('Plan artifact is missing');
+    expect(submitted.stderr).toContain('Spec Pack set has no current human approval');
   });
 
   it('prints machine-readable Agent Context for a Codex-capable runtime', async () => {

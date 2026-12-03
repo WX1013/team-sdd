@@ -41,8 +41,8 @@ const mutationAnnotations = {
   openWorldHint: false,
 } as const;
 
-function jsonResult(value: unknown) {
-  return { content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
+function jsonResult(value: { ok: boolean }) {
+  return { ...(value.ok ? {} : { isError: true }), content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
 }
 
 export function createMcpServer(): McpServer {

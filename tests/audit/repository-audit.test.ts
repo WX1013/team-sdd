@@ -1,4 +1,4 @@
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -26,6 +26,51 @@ afterEach(async () => {
 });
 
 describe('read-only repository audit', () => {
+  it('rejects a completed snapshot with missing required artifacts and approvals', async () => {
+    const root = await createRoot();
+    const service = await createDelivery(root);
+    const repository = new LocalDeliveryRepository(root);
+    const delivery = await repository.read('DLV-001');
+    await repository.save({ ...delivery, state: 'DONE' });
+    const result = await service.verifyRepository({ mode: 'ci' });
+    expect(result.findings.map(({ code }) => code)).toEqual(expect.arrayContaining([
+      'DELIVERY_APPROVAL_MISSING', 'SPEC_PACK_MISSING', 'DELIVERY_CHECK_RECORD_STALE', 'REQUIREMENT_ARTIFACT_MISSING',
+    ]));
+  });
+
+  it('detects metadata that no longer agrees with the human approval and Design events', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.init();
+    const deliveryId = 'DLV-001';
+    await service.createDelivery({ id: deliveryId, title: 'Feature', type: 'FEATURE_CHANGE' });
+    await service.decideDesign({ deliveryId, reason: 'Design is needed', required: true, approvedBy: 'reviewer' });
+    await writeFile(requirementPath(root, deliveryId), 'draft');
+    await service.approve({ deliveryId, artifact: 'requirement', approvedBy: 'reviewer' });
+    await expect(service.verifyRepository({ mode: 'hook' })).resolves.toEqual({ ok: true, findings: [] });
+    const repository = new LocalDeliveryRepository(root);
+    const delivery = await repository.read(deliveryId);
+    await repository.save({ ...delivery, approvals: {}, design: { required: false, reason: 'Different' } });
+    const result = await service.verifyRepository({ mode: 'hook' });
+    expect(result.findings.map(({ code }) => code)).toEqual(expect.arrayContaining(['APPROVAL_EVENT_MISMATCH', 'DESIGN_DECISION_EVENT_MISMATCH']));
+  });
+
+  it('reports symbolic links in Delivery and Spec enumeration', async () => {
+    const root = await createRoot();
+    const external = await createRoot();
+    const service = await createDelivery(root);
+    const deliveryDir = join(root, 'sdd/deliveries');
+    const specsDir = join(deliveryDir, 'DLV-001', 'specs');
+    await mkdir(specsDir);
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    await symlink(external, join(deliveryDir, 'DLV-002'), linkType);
+    await symlink(external, join(specsDir, 'SP-001'), linkType);
+    const result = await service.verifyRepository({ mode: 'hook' });
+    expect(result.findings.map(({ code }) => code)).toEqual(expect.arrayContaining(['DELIVERY_METADATA_INVALID', 'SPEC_DIRECTORY_INVALID']));
+    await expect(service.getStatus({ deliveryId: 'DLV-002' })).rejects.toMatchObject({ code: 'PROJECT_PATH_UNSAFE' });
+    await expect(service.listDeliveries()).resolves.toMatchObject({ invalid: [expect.objectContaining({ id: 'DLV-002', code: 'PROJECT_PATH_UNSAFE' })] });
+  });
+
   it('reports a malformed event row without changing metadata or events', async () => {
     const root = await createRoot();
     const service = await createDelivery(root);
@@ -77,6 +122,21 @@ describe('read-only repository audit', () => {
       findings: expect.arrayContaining([expect.objectContaining({ code: 'EVENT_SPEC_TRANSITION_INVALID' })]),
     });
   });
+
+  it('handles large CI output and reports the failure tail', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.init();
+    const scripts = { test: 'node fixture.cjs', typecheck: 'node -v', build: 'node -v' };
+    await writeFile(join(root, 'package.json'), JSON.stringify({ scripts }));
+    const fixture = join(root, 'fixture.cjs');
+    await writeFile(fixture, "process.stdout.write('x'.repeat(2 * 1024 * 1024));");
+    await expect(service.verifyRepository({ mode: 'ci' })).resolves.toMatchObject({ ok: true });
+    await appendFile(fixture, "process.stdout.write('fixture failure tail'); process.exitCode = 3;");
+    await expect(service.verifyRepository({ mode: 'ci' })).resolves.toMatchObject({ ok: false, findings: [
+      expect.objectContaining({ code: 'CI_CHECK_FAILED', message: expect.stringContaining('fixture failure tail') }),
+    ] });
+  }, 15000);
 
   it('runs the active Gate for every Delivery in CI mode', async () => {
     const root = await createRoot();

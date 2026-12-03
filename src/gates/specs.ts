@@ -1,3 +1,4 @@
+import { markdownSections, visibleMarkdown } from '../markdown/structure.js';
 import { validateRequiredSections, type ArtifactStore } from '../artifacts/artifact-store.js';
 import type { DeliveryMetadata, SpecId } from '../domain/types.js';
 import type { GateFinding, GateResult } from './types.js';
@@ -23,17 +24,11 @@ function finding(code: string, message: string, artifact: string, nextStep: stri
 }
 
 function section(markdown: string, heading: string): string {
-  const headings = [...markdown.matchAll(/^##\s+(.+)$/gm)];
-  const index = headings.findIndex((match) => match[1]?.trim() === heading);
-  if (index < 0) return '';
-  const current = headings[index]!;
-  const start = (current.index ?? 0) + current[0].length;
-  const end = headings[index + 1]?.index ?? markdown.length;
-  return markdown.slice(start, end);
+  return markdownSections(markdown, (name) => name === heading)[0]?.body ?? '';
 }
 
 export function extractSpecAcceptanceCriteria(markdown: string): string[] {
-  return [...new Set(section(markdown, 'Acceptance Criteria').match(/\bAC-\d+\b/g) ?? [])];
+  return [...new Set(section(visibleMarkdown(markdown), 'Acceptance Criteria').match(/\bAC-\d+\b/g) ?? [])];
 }
 
 function acceptanceCriteria(markdown: string): string[] {
@@ -72,60 +67,11 @@ type DeliveryCheckKey = 'integration' | 'regression' | 'deliveryAcceptance';
 type CheckStatus = 'PASS' | 'FAIL';
 type CheckOutcome = { passed: boolean; failed: boolean };
 
-function deliveryResultMarkdown(markdown: string): string {
-  let fence: string | undefined;
-  let inComment = false;
-  return markdown.split(/\r?\n/).map((line) => {
-    if (fence) {
-      const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1];
-      if (closing && closing[0] === fence[0] && closing.length >= fence.length) fence = undefined;
-      return '';
-    }
-    if (!inComment) {
-      const opening = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-      if (opening) {
-        fence = opening;
-        return '';
-      }
-    }
-    if (!inComment && /^(?: {4}|\t)/.test(line)) return '';
-    let visible = '';
-    let offset = 0;
-    while (offset < line.length) {
-      if (inComment) {
-        const end = line.indexOf('-->', offset);
-        if (end === -1) break;
-        inComment = false;
-        offset = end + 3;
-      } else {
-        const start = line.indexOf('<!--', offset);
-        if (start === -1) {
-          visible += line.slice(offset);
-          break;
-        }
-        visible += line.slice(offset, start);
-        inComment = true;
-        offset = start + 4;
-      }
-    }
-    return visible;
-  }).join('\n');
-}
-
 function deliverySectionBodies(markdown: string, key: DeliveryCheckKey): string[] {
   const headingPattern = key === 'deliveryAcceptance'
     ? /^Delivery\s+(?:Level\s+)?Acceptance\b/i
     : new RegExp(`^${key}\\b`, 'i');
-  const headings = [...markdown.matchAll(/^##\s+(.+)$/gm)];
-  const bodies: string[] = [];
-  for (const [index, match] of headings.entries()) {
-    const heading = match[1]?.trim() ?? '';
-    if (!headingPattern.test(heading)) continue;
-    const start = (match.index ?? 0) + match[0].length;
-    const end = headings[index + 1]?.index ?? markdown.length;
-    bodies.push(markdown.slice(start, end));
-  }
-  return bodies;
+  return markdownSections(markdown, (heading) => headingPattern.test(heading)).map(({ body }) => body);
 }
 
 function officialStatusFromLine(
@@ -138,13 +84,18 @@ function officialStatusFromLine(
     : key === 'integration'
       ? '(?:Local\\s+)?Integration(?:\\s+Verification)?'
       : 'Regression(?:\\s+Verification)?';
-  const separator = '(?:\\s*[:：]\\s*|\\s+)';
-  const status = '(PASS|FAIL|FAILED|ERROR|BLOCKED)(?![A-Za-z0-9_-])';
   const label = source === 'legacy' ? keyLabel : `(?:${keyLabel}|Result)`;
   // Explicit per-key arguments can also start with a bare status or the legacy "acceptance PASS".
   const prefix = source === 'explicit'
     ? `(?:(?:${label}${key === 'deliveryAcceptance' ? '|Acceptance' : ''})${separator})?`
     : `${label}${separator}`;
+  return statusWithPrefix(line, prefix);
+}
+
+const separator = '(?:[ \t]*[:：][ \t]*|[ \t]+)';
+
+function statusWithPrefix(line: string, prefix: string): CheckStatus | undefined {
+  const status = '(PASS|FAIL(?:ED)?|ERROR|BLOCKED)(?![A-Za-z0-9_-])';
   const match = line.match(new RegExp(`^\\s*(?:[-*+]\\s*)?(?:\\[[ xX]\\]\\s*)?${prefix}${status}`, 'i'));
   if (!match?.[1]) return undefined;
   return match[1].toUpperCase() === 'PASS' ? 'PASS' : 'FAIL';
@@ -155,10 +106,14 @@ function evaluateDeliveryResultLines(
   key: DeliveryCheckKey,
   source: 'section' | 'legacy' | 'explicit',
 ): CheckOutcome {
+  return evaluateResults(lines, (line) => officialStatusFromLine(line, key, source));
+}
+
+function evaluateResults(lines: readonly string[], getStatus: (line: string) => CheckStatus | undefined): CheckOutcome {
   let hasPass = false;
   let hasFail = false;
   for (const line of lines) {
-    const status = officialStatusFromLine(line, key, source);
+    const status = getStatus(line);
     if (status === 'PASS') hasPass = true;
     else if (status === 'FAIL') hasFail = true;
   }
@@ -167,18 +122,16 @@ function evaluateDeliveryResultLines(
 
 function evaluateDeliveryMarkdownEvidence(markdown: string, key: DeliveryCheckKey): CheckOutcome {
   const bodies = deliverySectionBodies(markdown, key);
-  return bodies.length > 0
-    ? evaluateDeliveryResultLines(bodies.flatMap((body) => body.split('\n')), key, 'section')
-    : evaluateDeliveryResultLines(markdown.split('\n'), key, 'legacy');
+  const legacy = evaluateDeliveryResultLines(markdown.split('\n'), key, 'legacy');
+  if (bodies.length === 0) return legacy;
+  const scoped = evaluateDeliveryResultLines(bodies.flatMap((body) => body.split('\n')), key, 'section');
+  const failed = scoped.failed || legacy.failed;
+  return { passed: scoped.passed && !failed, failed };
 }
 
 function planTasks(markdown: string): Array<{ title: string; body: string }> {
-  const matches = [...markdown.matchAll(/^###\s+Task\s+(.+)$/gm)];
-  return matches.map((match, index) => {
-    const start = (match.index ?? 0) + match[0].length;
-    const end = matches[index + 1]?.index ?? markdown.length;
-    return { title: match[1]?.trim() ?? '', body: markdown.slice(start, end) };
-  });
+  return markdownSections(markdown, (heading) => /^Task[ \t]+/i.test(heading), 3)
+    .map(({ title, body }) => ({ title: title.replace(/^Task[ \t]+/i, ''), body }));
 }
 
 export function findDependencyCycle(graph: ReadonlyMap<string, readonly string[]>): string[] | undefined {
@@ -231,6 +184,7 @@ export async function evaluateSpecGate(input: SpecGateInput): Promise<GateResult
       findings.push(finding('SPEC_ARTIFACT_MISSING', `Spec artifact is missing for ${spec.id}.`, `${spec.id}/spec.md`, 'Create the required Spec Pack artifact.'));
       continue;
     }
+    markdown = visibleMarkdown(markdown);
     for (const issue of validateRequiredSections(markdown, specSections)) {
       findings.push(finding('SPEC_CONTENT_INVALID', `${spec.id}: ${issue}`, `${spec.id}/spec.md`, 'Complete the Spec Pack content contract.'));
     }
@@ -238,7 +192,11 @@ export async function evaluateSpecGate(input: SpecGateInput): Promise<GateResult
       findings.push(finding('SPEC_REVIEW_CONSTRAINT_MISSING', `${spec.id} must include the mandatory independent review clause in Constraints.`, `${spec.id}/spec.md`, 'Copy the canonical review clause from the Spec template and request a current Spec approval.'));
     }
     sourceText.push(section(markdown, 'Requirement Sources'));
-    const deps = dependencies(markdown);
+    const documented = new Set(dependencies(markdown));
+    const deps = [...new Set(spec.dependencies)];
+    if (documented.size !== deps.length || deps.some((id) => !documented.has(id))) {
+      findings.push(finding('SPEC_DEPENDENCIES_MISMATCH', `${spec.id} Dependencies differ from delivery.yaml.`, `${spec.id}/spec.md`, 'Make Dependencies match the graph recorded by Team SDD Core.'));
+    }
     for (const dependency of deps) {
       if (!ids.has(dependency)) {
         findings.push(finding('SPEC_DEPENDENCY_INVALID', `${spec.id} depends on unknown Spec Pack ${dependency}.`, `${spec.id}/spec.md`, 'Reference an existing Spec Pack or remove the dependency.'));
@@ -263,8 +221,8 @@ export async function evaluateSpecGate(input: SpecGateInput): Promise<GateResult
 
   const approval = input.delivery.approvals.spec;
   let hasCurrentApproval = false;
-  if (approval && findings.every(({ code }) => code !== 'SPEC_ARTIFACT_MISSING')) {
-    hasCurrentApproval = approval.hash === await input.artifacts.hashSpecSet(input.delivery);
+  if (approval && input.delivery.specs.length > 0 && findings.every(({ code }) => code !== 'SPEC_ARTIFACT_MISSING')) {
+    hasCurrentApproval = await input.artifacts.hasCurrentSpecSetHash(input.delivery, approval.hash).catch(() => false);
   }
   if (!hasCurrentApproval) {
     findings.push(finding('SPEC_APPROVAL_MISSING', 'Spec Pack set has no current human approval.', 'specs/', 'Request a human approval for the current Spec Pack set.'));
@@ -287,10 +245,12 @@ export async function evaluatePlanGate(input: PackGateInput): Promise<GateResult
   }
   try {
     plan = await input.artifacts.read({ deliveryId: input.delivery.id, specId: input.specId, kind: 'plan' });
+    plan = visibleMarkdown(plan);
+    if (!plan.trim()) findings.push(finding('PLAN_CONTENT_INVALID', 'Plan is empty.', `${input.specId}/plan.md`, 'Write concrete Plan tasks before submitting.'));
   } catch {
     findings.push(finding('PLAN_ARTIFACT_MISSING', 'Plan artifact is missing.', `${input.specId}/plan.md`, 'Create plan.md with test, implementation, and verification tasks.'));
   }
-  if (plan) {
+  if (plan.trim()) {
     for (const issue of validateRequiredSections(plan, [])) {
       findings.push(finding('PLAN_CONTENT_INVALID', issue, `${input.specId}/plan.md`, 'Remove the placeholder from the plan.'));
     }
@@ -328,7 +288,7 @@ export async function evaluatePlanGate(input: PackGateInput): Promise<GateResult
     }
   }
   if (specSummary) {
-    for (const dependency of dependencies(spec)) {
+    for (const dependency of specSummary.dependencies) {
       const dependencySpec = input.delivery.specs.find((candidate) => candidate.id === dependency);
       if (!dependencySpec || dependencySpec.state !== 'DONE') {
         findings.push(finding('PLAN_DEPENDENCY_NOT_DONE', `Plan dependency ${dependency} is not DONE.`, `${input.specId}/plan.md`, `Complete dependency ${dependency} before submitting this plan.`));
@@ -352,26 +312,39 @@ export async function evaluateCheckGate(input: PackGateInput & { checkSnapshot?:
     return { ok: false, findings: [finding('SPEC_ARTIFACT_MISSING', 'Spec artifact is missing.', `${input.specId}/spec.md`, 'Create spec.md before submitting Check.')] };
   }
   const sourceGate = await evaluateSpecGate(input);
-  const requiredEvidence = ['Tests PASS', 'Build PASS', 'Static Checks PASS'];
-  const findings = requiredEvidence
-    .filter((evidence) => !check.includes(evidence))
-    .map((evidence) => finding('CHECK_EVIDENCE_MISSING', `Check is missing evidence: ${evidence}.`, `${input.specId}/check.md`, `Record fresh ${evidence} evidence.`));
+  const visible = visibleMarkdown(check);
+  const resultsIn = (heading: string, label: string): CheckOutcome => evaluateResults(
+    markdownSections(visible, (name) => name.toLowerCase() === heading.toLowerCase()).flatMap(({ body }) => body.split('\n')),
+    (line) => statusWithPrefix(line, `${label}${separator}`),
+  );
+  const findings = ['Tests', 'Build', 'Static Checks']
+    .filter((label) => !resultsIn('Automated Verification', label).passed)
+    .map((label) => finding('CHECK_EVIDENCE_MISSING', `Check requires an unambiguous ${label} PASS result.`, `${input.specId}/check.md`, `Record the current ${label} verdict under Automated Verification.`));
+  if (/<(?:核验完成后|运行 |审查后填写|真实审查者|所审查的|本 Spec 的|真实宿主|审查完成后|阻塞问题数|修复后的|最后一次|ISO-8601|运行完成后|说明本 Spec|说明接口或|仅当 AC)[^>\n]*>/.test(visible)) {
+    findings.push(finding('CHECK_TEMPLATE_UNFILLED', 'Check still contains unfilled template fields.', `${input.specId}/check.md`, 'Replace the generated prompts with actual evidence or document why an optional item does not apply.'));
+  }
   findings.push(...(sourceGate.ok ? [] : sourceGate.findings));
   if (!input.delivery.execution) findings.push(finding('EXECUTION_CHOICE_MISSING', 'This Delivery has no recorded execution choice.', 'delivery.yaml', 'Ask the developer and use sdd execution select before completing the Spec.'));
   for (const error of independentReviewErrors(check)) {
     findings.push(finding('CHECK_INDEPENDENT_REVIEW_MISSING', error, `${input.specId}/check.md`, 'Run one independent Spec review, resolve blocking findings and record its real host reference and reviewed version.'));
   }
   for (const criterion of acceptanceCriteria(spec)) {
-    if (!new RegExp(`\\b${criterion}\\s+PASS\\b`, 'i').test(section(check, 'Acceptance Criteria'))) {
+    if (!resultsIn('Acceptance Criteria', criterion).passed) {
       findings.push(finding('CHECK_AC_UNCOVERED', `Check does not record ${criterion} PASS.`, `${input.specId}/check.md`, `Record fresh PASS evidence for ${criterion}.`));
     }
   }
-  const review = section(check, 'Code Review');
-  if (!/\bCritical Issues:\s*0\b/i.test(review) || !/\bImportant Issues:\s*0\b/i.test(review)) {
+  const review = markdownSections(visible, (name) => name === 'Code Review').map(({ body }) => body).join('\n');
+  const hasZeroIssues = (label: string) => {
+    const counts = [...review.matchAll(new RegExp(`^[ \t]*(?:[-*+] +)?${label}:[ \t]*(.+)$`, 'gmi'))];
+    return counts.length > 0 && counts.every((match) => match[1]?.trim() === '0');
+  };
+  if (!hasZeroIssues('Critical Issues') || !hasZeroIssues('Important Issues')) {
     findings.push(finding('CHECK_REVIEW_NOT_CLEAN', 'Check Code Review must record Critical Issues: 0 and Important Issues: 0.', `${input.specId}/check.md`, 'Resolve review findings and record zero Critical and Important issues.'));
   }
-  const freshEvidence = section(check, 'Fresh Verification Evidence');
-  if (!/\bCommand\s*:/i.test(freshEvidence) || !/\bOccurred At\s*:/i.test(freshEvidence) || !/\bResult\s*:\s*PASS\b/i.test(freshEvidence)) {
+  const freshEvidence = section(visible, 'Fresh Verification Evidence');
+  if (!/^[ \t]*(?:[-*+] +)?Command[ \t]*:[ \t]*\S/im.test(freshEvidence)
+    || !/^[ \t]*(?:[-*+] +)?Occurred At[ \t]*:[ \t]*\S/im.test(freshEvidence)
+    || !resultsIn('Fresh Verification Evidence', 'Result').passed) {
     findings.push(finding('CHECK_FRESH_EVIDENCE_MISSING', 'Check requires fresh verification evidence.', `${input.specId}/check.md`, 'Record command, time, and result in Fresh Verification Evidence.'));
   }
   return findings.length === 0 ? { ok: true } : { ok: false, findings };
@@ -405,8 +378,8 @@ export async function evaluateDeliveryCheckGate(input: SpecGateInput & { evidenc
   if (input.delivery.specs.some((spec) => spec.state !== 'DONE')) {
     findings.push(finding('DELIVERY_SPECS_NOT_DONE', 'All Spec Packs must be DONE before Delivery Check.', 'delivery.yaml', 'Complete every Spec Pack before submitting Delivery Check.'));
   }
-  const visibleCheck = deliveryResultMarkdown(check);
-  if (!visibleCheck.includes('Requirement Coverage: 100%')) {
+  const visibleCheck = visibleMarkdown(check);
+  if (!/^\s*(?:[-*+] +)?Requirement Coverage[ \t]*:[ \t]*100%[ \t]*$/im.test(visibleCheck)) {
     findings.push(finding('DELIVERY_COVERAGE_MISSING', 'Delivery Check must record 100% Requirement Coverage.', 'check.md', 'Record Requirement Coverage: 100% after verification.'));
   }
 
@@ -416,7 +389,7 @@ export async function evaluateDeliveryCheckGate(input: SpecGateInput & { evidenc
     ['regression', 'DELIVERY_REGRESSION_EVIDENCE_MISSING', 'regression'],
     ['deliveryAcceptance', 'DELIVERY_ACCEPTANCE_EVIDENCE_MISSING', 'delivery acceptance'],
   ] as const) {
-    const evidenceLines = (evidence?.[key] ?? []).flatMap((value) => deliveryResultMarkdown(value).split('\n'));
+    const evidenceLines = (evidence?.[key] ?? []).flatMap((value) => visibleMarkdown(value).split('\n'));
     const explicitEvidence = evaluateDeliveryResultLines(evidenceLines, key, 'explicit');
     const markdownEvidence = evaluateDeliveryMarkdownEvidence(visibleCheck, key);
     if (explicitEvidence.failed || markdownEvidence.failed || (!explicitEvidence.passed && !markdownEvidence.passed)) {

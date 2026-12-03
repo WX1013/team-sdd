@@ -73,7 +73,7 @@ describe('Team SDD workflow service', () => {
     await mkdir(join(checkPath, '..'), { recursive: true });
     await writeFile(checkPath, '# Delivery Check\n\nRequirement Coverage: 100%\n\nIntegration PASS\nRegression PASS\nDelivery Acceptance PASS');
 
-    await expect(service.getNext({ deliveryId: 'DLV-001' })).resolves.toMatchObject({ activity: 'CHECK', blockers: [] });
+    await expect(service.getNext({ deliveryId: 'DLV-001' })).resolves.toMatchObject({ activity: 'CHECK', blockers: [], requiredArtifacts: [join('sdd', 'deliveries', 'DLV-001', 'check.md')] });
   });
 
   it('advances an application Delivery only after the Requirement Gate passes', async () => {

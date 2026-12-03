@@ -1,3 +1,6 @@
 
 # Keep the CLI shebang portable even with Windows autocrlf.
 src/cli.ts text eol=lf
+
+# Git executes this script with a POSIX shell, including on Windows.
+.githooks/* text eol=lf

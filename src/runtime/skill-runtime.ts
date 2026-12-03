@@ -1,3 +1,4 @@
+import type { ReviewCapability } from './capabilities.js';
 import type { ExecutionDelegation, ExecutionMethod } from '../domain/types.js';
 import type { ProjectChecks, ProjectExecutionStrategy } from '../config/project-config.js';
 import type { GateFinding } from '../gates/types.js';
@@ -44,6 +45,7 @@ export type ResolveSkillRuntimeInput = {
   deliveryCheck?: boolean;
   checks?: ProjectChecks;
   capabilities: AgentCapabilities;
+  subagentCapability?: ReviewCapability;
 };
 
 function routeInstructions(provider: SkillProvider, skills: readonly string[]): string[] {
@@ -61,15 +63,18 @@ export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSk
   const routes = method === 'native' ? nativeLogicalSkillRoutes : input.routes ?? defaultLogicalSkillRoutes;
   const route = routes[logicalSkill];
   const blockers: GateFinding[] = [];
+  const subagentCapability = input.subagentCapability ?? (input.capabilities.subagents ? 'supported' : 'unsupported');
   const execution: ExecutionStrategy = logicalSkill !== 'implementation' || delegation === 'inline'
     ? 'inline'
-    : input.capabilities.subagents ? 'subagent' : 'inline';
-  if (logicalSkill === 'implementation' && delegation === 'subagent' && !input.capabilities.subagents) {
+    : subagentCapability === 'supported' || (delegation === 'subagent' && subagentCapability === 'unknown') ? 'subagent' : 'inline';
+  if (logicalSkill === 'implementation' && delegation === 'subagent' && subagentCapability === 'unsupported') {
     blockers.push({
       code: 'EXECUTION_STRATEGY_UNAVAILABLE',
       message: 'Project configuration requires subagent execution, but this Agent does not support subagents.',
       artifact: 'execution.strategy',
-      nextStep: 'Use an Agent with subagent capability or set execution.delegation to auto or inline.',
+      nextStep: executionSource === 'delivery'
+        ? 'Continue in an Agent with subagent capability; project defaults do not override the recorded Delivery choice.'
+        : 'Use an Agent with subagent capability or set the project execution.delegation to auto or inline.',
     });
   }
 
@@ -80,7 +85,10 @@ export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSk
       ? 'mcp'
       : 'prompt';
   if (!completed && adapter === 'prompt') {
-    const missing = (['shell', 'fileRead', 'fileWrite'] as const).filter((capability) => !input.capabilities[capability]);
+    const canSubmitWithoutShell = input.capabilities.mcp && (input.activity === 'PLAN' || input.deliveryCheck);
+    const missing = (['shell', 'fileRead', 'fileWrite'] as const).filter(
+      (capability) => !input.capabilities[capability] && (capability !== 'shell' || !canSubmitWithoutShell),
+    );
     if (missing.length > 0) {
       blockers.push({
         code: 'SKILL_RUNTIME_CAPABILITY_MISSING',
@@ -93,7 +101,7 @@ export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSk
 
   const skills = completed ? [] : method === 'native' ? [...route.skills] : effectiveRouteSkills(logicalSkill, route, execution);
   const independentReviewRequired = input.specReview ?? requiresIndependentReview(input.activity);
-  const instructions = completed ? ['Delivery is complete. No further action is required.'] : input.deliveryCheck ? deliveryCheckInstructions(input.capabilities.mcp) : nativeExecution
+  let instructions = completed ? ['Delivery is complete. No further action is required.'] : input.deliveryCheck ? deliveryCheckInstructions(input.capabilities.mcp) : nativeExecution
     ? nativeExecutionInstructions(logicalSkill, execution, input.capabilities.mcp, input.checks)
     : [
         ...routeInstructions(route.provider, skills),
@@ -104,6 +112,10 @@ export function resolveSkillRuntime(input: ResolveSkillRuntimeInput): ResolvedSk
         ] : []),
         ...(independentReviewRequired ? independentReviewInstructions : []),
       ];
+
+  if (!completed && logicalSkill === 'implementation' && delegation === 'subagent' && subagentCapability === 'unknown') {
+    instructions = ['Confirm this host can dispatch subagents before implementation; do not silently change the recorded delegation.', ...instructions];
+  }
 
   return {
     logicalSkill,

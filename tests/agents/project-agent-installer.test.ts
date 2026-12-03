@@ -1,8 +1,11 @@
+import { createHash } from 'node:crypto';
 import { access, appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as atomicWrite from '../../src/storage/atomic-write.js';
 import { createProjectAgentInstaller, parseAgentSelection, parseSkillSelection } from '../../src/agents/index.js';
+import { claudePreToolUseHookCommand, legacyClaudePreToolUseHookCommand } from '../../src/integrations/agent-guard.js';
 
 const roots: string[] = [];
 
@@ -188,10 +191,70 @@ describe('project Agent installer', () => {
         matcher: 'Edit|Write|MultiEdit|NotebookEdit',
         hooks: [expect.objectContaining({
           type: 'command',
-          command: 'node "${CLAUDE_PROJECT_DIR:-.}/node_modules/@zbp/sdd/dist/cli.js" guard-hook',
+          command: claudePreToolUseHookCommand,
         })],
       }),
     ]));
+  });
+
+  it('migrates the exact managed legacy Claude Hook while retaining adjacent user hooks', async () => {
+    const root = await createRoot();
+    const installer = createProjectAgentInstaller();
+    await installer.sync({ root, agents: ['claude'] });
+    const path = join(root, '.claude/settings.json');
+    const manifestPath = join(root, '.sdd/runtime/agent-installations.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+    delete manifest.managedEntries.claudeGuardHookPortable;
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    const userHook = { type: 'command', command: 'echo keep' };
+    const matcher = 'Edit|Write|MultiEdit|NotebookEdit';
+    await writeFile(path, JSON.stringify({ hooks: { PreToolUse: [{ matcher, hooks: [
+      userHook, { command: legacyClaudePreToolUseHookCommand, type: 'command' },
+    ] }] } }));
+    await installer.sync({ root, agents: ['claude'] });
+    expect(JSON.parse(await readFile(path, 'utf8')).hooks.PreToolUse).toEqual([
+      { matcher, hooks: [userHook, { type: 'command', command: claudePreToolUseHookCommand }] },
+    ]);
+  });
+
+  it('does not create adapter directories when configuration preflight fails', async () => {
+    const root = await createRoot();
+    await writeFile(join(root, '.mcp.json'), '');
+    const installer = createProjectAgentInstaller();
+    await expect(installer.sync({ root, agents: ['claude', 'cursor'] })).rejects.toMatchObject({ code: 'MCP_CONFIG_INVALID' });
+    for (const directory of ['.sdd', '.agents', '.claude', '.cursor']) {
+      await expect(access(join(root, directory))).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+    await expect(readFile(join(root, '.mcp.json'), 'utf8')).resolves.toBe('');
+  });
+
+  it('rolls back newly installed files when a late sync write fails', async () => {
+    const root = await createRoot();
+    const before = JSON.stringify({ mcpServers: { user: { command: 'keep' } } });
+    await writeFile(join(root, '.mcp.json'), before);
+    const replace = vi.spyOn(atomicWrite, 'replaceTextFile').mockRejectedValueOnce(new Error('fixture write failure'));
+    try {
+      await expect(createProjectAgentInstaller().sync({ root, agents: ['claude'] })).rejects.toThrow('fixture write failure');
+      await expect(readFile(join(root, '.mcp.json'), 'utf8')).resolves.toBe(before);
+      await expect(access(join(root, '.claude/commands/sdd/next.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(access(join(root, '.sdd/runtime/agent-installations.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      replace.mockRestore();
+    }
+  });
+
+  it('compares reordered marketplace entries structurally and detects missing entries', async () => {
+    const root = await createRoot();
+    const installer = createProjectAgentInstaller();
+    await installer.sync({ root, agents: ['codex'] });
+    const path = '.agents/plugins/marketplace.json';
+    const marketplace = JSON.parse(await readFile(join(root, path), 'utf8'));
+    marketplace.plugins[0] = Object.fromEntries(Object.entries(marketplace.plugins[0]).reverse());
+    await writeFile(join(root, path), JSON.stringify(marketplace));
+    await installer.sync({ root, agents: ['codex'] });
+    await expect(installer.inspect({ root, agents: ['codex'] })).resolves.toContainEqual({ path, status: 'present' });
+    await writeFile(join(root, path), JSON.stringify({ ...marketplace, plugins: [] }));
+    await expect(installer.inspect({ root, agents: ['codex'] })).resolves.toContainEqual({ path, status: 'missing' });
   });
 
   it('supports installing only core Skills or a subset of domain integration Skills', async () => {
@@ -280,6 +343,19 @@ describe('project Agent installer', () => {
     };
     expect(settings.hooks?.PreToolUse).toHaveLength(1);
     expect(settings.hooks?.PreToolUse?.[0]?.matcher).toBe('Bash');
+  });
+
+  it('leaves the installation intact when a managed config is temporarily invalid', async () => {
+    const root = await createRoot();
+    const installer = createProjectAgentInstaller();
+    await installer.sync({ root, agents: ['claude'] });
+    const paths = ['.claude/commands/sdd/new.md', '.claude/settings.json', '.sdd/runtime/agent-installations.json'];
+    const snapshot = () => Promise.all(paths.map((path) => readFile(join(root, path), 'utf8')));
+    const before = await snapshot();
+    await writeFile(join(root, '.mcp.json'), '{');
+    await expect(installer.remove({ root, agents: ['claude'] })).rejects.toMatchObject({ code: 'MCP_CONFIG_INVALID' });
+    await expect(snapshot()).resolves.toEqual(before);
+    await expect(readFile(join(root, '.mcp.json'), 'utf8')).resolves.toBe('{');
   });
 
   it('preserves user hooks sharing the same Claude matcher group and custom Codex plugins named team-sdd on remove', async () => {
@@ -462,6 +538,26 @@ describe('project Agent installer', () => {
     await expect(installer.inspect({ root, agents: ['claude'] })).rejects.toMatchObject({
       code: 'AGENT_INSTALL_MANIFEST_INVALID',
     });
+  });
+
+  it('refuses invalid installation records without deleting unrelated files', async () => {
+    const root = await createRoot();
+    const installer = createProjectAgentInstaller();
+    await installer.sync({ root, agents: ['claude'] });
+    const manifestPath = join(root, '.sdd/runtime/agent-installations.json');
+    const before = await readFile(manifestPath, 'utf8');
+    const unrelatedPath = join(root, 'notes.txt');
+    const content = 'Keep these project notes';
+    await writeFile(unrelatedPath, content);
+    const validRecord = { agent: 'claude', sha256: createHash('sha256').update(content).digest('hex') };
+    for (const [path, record] of [['notes.txt', validRecord], ['.claude/commands/sdd/new.md', null]] as const) {
+      const manifest = JSON.parse(before);
+      manifest.files[path] = record;
+      await writeFile(manifestPath, JSON.stringify(manifest));
+      await expect(installer.prune({ root })).rejects.toMatchObject({ code: 'AGENT_INSTALL_MANIFEST_INVALID' });
+      await expect(installer.remove({ root, agents: ['claude'] })).rejects.toMatchObject({ code: 'AGENT_INSTALL_MANIFEST_INVALID' });
+      await expect(readFile(unrelatedPath, 'utf8')).resolves.toBe(content);
+    }
   });
 
   it('prunes stale managed domain Skill files after switching to core-only Skills', async () => {

@@ -56,7 +56,8 @@ describe('Team SDD diagnostics and bounded repair', () => {
     await writeFile(fakeGit, `#!/usr/bin/env sh
 if [ "$1" = "rev-parse" ] && [ "$2" = "--is-inside-work-tree" ]; then printf 'true\\n'; exit 0; fi
 if [ "$1" = "rev-parse" ] && [ "$2" = "--show-toplevel" ]; then printf '%s\\n' '${root}'; exit 0; fi
-if [ "$1" = "config" ] && [ "$2" = "--local" ] && [ "$3" = "--get" ]; then exit 1; fi
+if [ "$1" = "rev-parse" ] && [ "$2" = "--git-path" ]; then printf '%s\\n' '.git/hooks/pre-commit'; exit 0; fi
+if [ "$1" = "config" ] && [ "$2" = "--get" ]; then exit 1; fi
 if [ "$1" = "config" ] && [ "$2" = "--local" ]; then printf 'config denied\\n' >&2; exit 2; fi
 exit 2
 `);
@@ -251,6 +252,17 @@ exit 128
     expect(withWrapper.findings.some((f) => f.code === 'PROJECT_WRAPPER_MISSING')).toBe(false);
   });
 
+  it('recognizes .slnx files but not similarly named directories for .NET', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.init();
+    await service.setCheckPreset({ preset: 'dotnet' });
+    await mkdir(join(root, 'NotAProject.csproj'));
+    expect((await service.doctor()).findings.map(({ code }) => code)).toContain('PROJECT_MANIFEST_MISSING');
+    await writeFile(join(root, 'Workspace.slnx'), '<Solution />');
+    expect((await service.doctor()).findings.map(({ code }) => code)).not.toContain('PROJECT_MANIFEST_MISSING');
+  });
+
   it('does not treat the documentation-only integrations directory as a required runtime adapter', async () => {
     const root = await createRoot();
     await mkdir(join(root, 'integrations'), { recursive: true });
@@ -352,19 +364,12 @@ exit 128
     await expect(readFile(requirement, 'utf8')).resolves.toBe(requirementBefore);
   });
 
-  it('repair creates only missing derived directories for an absent Delivery', async () => {
+  it('repair rejects absent Delivery metadata without making directories', async () => {
     const root = await createRoot();
     const service = createSddService({ root });
-
-    await expect(service.repair({ deliveryId: 'DLV-404', apply: true })).resolves.toMatchObject({
-      applied: true,
-      actions: ['.sdd', 'sdd/deliveries/DLV-404', 'sdd/deliveries/DLV-404/specs'],
-    });
-    await expect(access(join(root, '.sdd'))).resolves.toBeUndefined();
-    await expect(access(join(root, 'sdd/deliveries/DLV-404/specs'))).resolves.toBeUndefined();
-    await expect(access(join(root, 'sdd/deliveries/DLV-404/delivery.yaml'))).rejects.toMatchObject({ code: 'ENOENT' });
-    await expect(access(join(root, 'sdd/deliveries/DLV-404/requirement.md'))).rejects.toMatchObject({ code: 'ENOENT' });
-    await expect(access(join(root, '.sdd/events/DLV-404.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(service.repair({ deliveryId: 'DLV-404', apply: true })).rejects.toMatchObject({ code: 'INVALID_DELIVERY_METADATA' });
+    await expect(access(join(root, '.sdd'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(access(join(root, 'sdd'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('rejects an invalid repair Delivery ID before creating directories', async () => {

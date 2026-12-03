@@ -1,7 +1,7 @@
 ---
 description: 查看 Team SDD 的下一项受治理动作。
 argument-hint: <delivery-id>
-allowed-tools: mcp__team-sdd__sdd_get_context, mcp__team-sdd__sdd_next
+allowed-tools: Read, Write, Bash, mcp__team-sdd__sdd_get_context, mcp__team-sdd__sdd_next, mcp__team-sdd__sdd_submit_artifact, mcp__team-sdd__sdd_select_execution
 disable-model-invocation: true
 ---
 

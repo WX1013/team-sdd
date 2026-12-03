@@ -10,6 +10,7 @@ export type ManagedConfigEntries = {
   mcp?: boolean;
   cursorMcp?: boolean;
   claudeGuardHook?: boolean;
+  claudeGuardHookPortable?: boolean;
   codexMarketplace?: boolean;
 };
 

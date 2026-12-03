@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { replaceTextFile } from '../storage/atomic-write.js';
 import { DomainError } from '../domain/errors.js';
-import { claudePreToolUseHookCommand, claudePreToolUseMatcher } from '../integrations/agent-guard.js';
+import { claudePreToolUseHookCommand, claudePreToolUseMatcher, legacyClaudePreToolUseHookCommand } from '../integrations/agent-guard.js';
 import {
   agentNames,
   domainSkillNames,
@@ -32,6 +34,7 @@ const teamSddClaudeGuardHookEntry = {
   type: 'command',
   command: claudePreToolUseHookCommand,
 };
+const legacyClaudeGuardHookEntry = { type: 'command', command: legacyClaudePreToolUseHookCommand };
 const teamSddClaudeGuardHook = {
   matcher: claudePreToolUseMatcher,
   hooks: [teamSddClaudeGuardHookEntry],
@@ -63,7 +66,7 @@ function skillAssets(name: keyof typeof sharedSkillAssets, destinationRoot: stri
     { agent, source: `${sourceRoot}/SKILL.md`, destination: `${destinationRoot}/${name}/SKILL.md` },
     ...sharedSkillAssets[name].map((reference) => ({
       agent,
-      source: name === 'technical-design' ? `design/${reference}` : `${sourceRoot}/references/${reference}`,
+      source: `${sourceRoot}/references/${reference}`,
       destination: `${destinationRoot}/${name}/references/${reference}`,
     })),
   ];
@@ -136,12 +139,25 @@ async function readOptionalFile(root: string, relativePath: string): Promise<str
   }
 }
 
+// Include all optional assets so an old selection can still be safely pruned.
+function managedFileOwners(): Map<string, ManagedFile['agent']> {
+  return new Map(outputFiles('', agentNames, domainSkillNames).map(({ destination, agent }) => [destination, agent]));
+}
+
 function parseManifest(raw: string | undefined): AgentInstallManifest {
-  if (!raw) return { version: 1, files: {} };
+  if (raw === undefined) return { version: 1, files: {} };
   try {
     const value = JSON.parse(raw) as AgentInstallManifest;
     if (value.version !== 1 || typeof value.files !== 'object' || value.files === null || Array.isArray(value.files)) {
       throw new Error('schema');
+    }
+    const owners = managedFileOwners();
+    for (const [path, record] of Object.entries(value.files)) {
+      if (!record || typeof record !== 'object' || Array.isArray(record)
+        || owners.get(path) !== record.agent || !owners.has(path)
+        || typeof record.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(record.sha256)) {
+        throw new Error('invalid managed file record');
+      }
     }
     if (
       value.domainSkills !== undefined
@@ -153,7 +169,7 @@ function parseManifest(raw: string | undefined): AgentInstallManifest {
       if (!value.managedEntries || typeof value.managedEntries !== 'object' || Array.isArray(value.managedEntries)) {
         throw new Error('schema');
       }
-      for (const key of ['mcp', 'cursorMcp', 'claudeGuardHook', 'codexMarketplace'] as const) {
+      for (const key of ['mcp', 'cursorMcp', 'claudeGuardHook', 'claudeGuardHookPortable', 'codexMarketplace'] as const) {
         const flag = (value.managedEntries as Record<string, unknown>)[key];
         if (flag !== undefined && typeof flag !== 'boolean') {
           throw new Error('schema');
@@ -177,7 +193,7 @@ function parseJsonObject(raw: string, code: string, label: string): Record<strin
 }
 
 function sameJson(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  return isDeepStrictEqual(left, right);
 }
 
 export function hasTeamSddClaudeGuardHook(settings: unknown): boolean {
@@ -196,6 +212,15 @@ export function hasTeamSddClaudeGuardHook(settings: unknown): boolean {
       return hookRecord.type === 'command' && hookRecord.command === claudePreToolUseHookCommand;
     });
   });
+}
+
+async function desiredCodexMarketplace(templateRoot: string): Promise<Record<string, unknown>> {
+  return parseJsonObject(await readFile(join(templateRoot, 'codex/plugins/marketplace.json'), 'utf8'), 'CODEX_MARKETPLACE_INVALID', 'Template Codex marketplace');
+}
+
+function codexMarketplaceMatches(marketplace: Record<string, unknown>): unknown[] {
+  if (!Array.isArray(marketplace.plugins)) throw new DomainError('CODEX_MARKETPLACE_INVALID', 'Codex marketplace plugins must be an array.');
+  return marketplace.plugins.filter((plugin) => typeof plugin === 'object' && plugin !== null && (plugin as { name?: unknown }).name === 'team-sdd');
 }
 
 function isLegacyTeamSddMarketplacePlugin(value: unknown): boolean {
@@ -288,32 +313,24 @@ async function removeEmptyManagedAncestors(root: string, relativeFilePath: strin
   }
 }
 
-async function removeManagedMcpServer(root: string, relativePath: string): Promise<void> {
+type RemovalEdit = { path: string; before: string; after?: string };
+
+async function planMcpRemoval(root: string, relativePath: string): Promise<RemovalEdit | undefined> {
   const existing = await readOptionalFile(root, relativePath);
   if (!existing) return;
-  let config: Record<string, unknown>;
-  try {
-    config = parseJsonObject(existing, 'MCP_CONFIG_INVALID', `Project ${relativePath}`);
-  } catch {
-    return;
-  }
+  const config = parseJsonObject(existing, 'MCP_CONFIG_INVALID', `Project ${relativePath}`);
   const servers = config.mcpServers;
   if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return;
   const record = { ...(servers as Record<string, unknown>) };
   if (!sameJson(record['team-sdd'], teamSddMcpServer)) return;
   delete record['team-sdd'];
-  await writeFile(join(root, relativePath), `${JSON.stringify({ ...config, mcpServers: record }, null, 2)}\n`, 'utf8');
+  return { path: relativePath, before: existing, after: `${JSON.stringify({ ...config, mcpServers: record }, null, 2)}\n` };
 }
 
-async function removeClaudeGuardHook(root: string): Promise<void> {
+async function planClaudeGuardRemoval(root: string, portable: boolean): Promise<RemovalEdit | undefined> {
   const existing = await readOptionalFile(root, claudeSettingsRelativePath);
   if (!existing) return;
-  let settings: Record<string, unknown>;
-  try {
-    settings = parseJsonObject(existing, 'CLAUDE_SETTINGS_INVALID', 'Project .claude/settings.json');
-  } catch {
-    return;
-  }
+  const settings = parseJsonObject(existing, 'CLAUDE_SETTINGS_INVALID', 'Project .claude/settings.json');
   const hooks = settings.hooks;
   if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return;
   const hooksRecord = { ...(hooks as Record<string, unknown>) };
@@ -330,7 +347,7 @@ async function removeClaudeGuardHook(root: string): Promise<void> {
       updatedPreToolUse.push(entry);
       continue;
     }
-    const remainingHooks = rec.hooks.filter((h) => !sameJson(h, teamSddClaudeGuardHookEntry));
+    const remainingHooks = rec.hooks.filter((h) => !sameJson(h, portable ? teamSddClaudeGuardHookEntry : legacyClaudeGuardHookEntry));
     if (remainingHooks.length !== rec.hooks.length) {
       changed = true;
       if (remainingHooks.length > 0) {
@@ -342,33 +359,27 @@ async function removeClaudeGuardHook(root: string): Promise<void> {
   }
   if (!changed) return;
   hooksRecord.PreToolUse = updatedPreToolUse;
-  await writeFile(join(root, claudeSettingsRelativePath), `${JSON.stringify({ ...settings, hooks: hooksRecord }, null, 2)}\n`, 'utf8');
+  return { path: claudeSettingsRelativePath, before: existing, after: `${JSON.stringify({ ...settings, hooks: hooksRecord }, null, 2)}\n` };
 }
 
-async function removeCodexMarketplacePlugin(root: string, templateRoot: string): Promise<void> {
+async function planCodexMarketplaceRemoval(root: string, templateRoot: string): Promise<RemovalEdit | undefined> {
   const marketplacePath = '.agents/plugins/marketplace.json';
   const existing = await readOptionalFile(root, marketplacePath);
   if (!existing) return;
-  let marketplace: Record<string, unknown>;
-  let desiredPlugin: unknown;
-  try {
-    marketplace = parseJsonObject(existing, 'CODEX_MARKETPLACE_INVALID', 'Codex marketplace');
-    const templateMarketplace = parseJsonObject(
-      await readFile(join(templateRoot, 'codex/plugins/marketplace.json'), 'utf8'),
-      'CODEX_MARKETPLACE_INVALID',
-      'Template Codex marketplace',
-    );
-    desiredPlugin = Array.isArray(templateMarketplace.plugins) ? templateMarketplace.plugins[0] : undefined;
-  } catch {
-    return;
-  }
+  const marketplace = parseJsonObject(existing, 'CODEX_MARKETPLACE_INVALID', 'Codex marketplace');
+  const templateMarketplace = parseJsonObject(
+    await readFile(join(templateRoot, 'codex/plugins/marketplace.json'), 'utf8'),
+    'CODEX_MARKETPLACE_INVALID',
+    'Template Codex marketplace',
+  );
+  const desiredPlugin = Array.isArray(templateMarketplace.plugins) ? templateMarketplace.plugins[0] : undefined;
   if (!Array.isArray(marketplace.plugins)) return;
   const filtered = marketplace.plugins.filter((plugin) => !(
     (desiredPlugin !== undefined && sameJson(plugin, desiredPlugin))
     || isLegacyTeamSddMarketplacePlugin(plugin)
   ));
   if (filtered.length === marketplace.plugins.length) return;
-  await writeFile(join(root, marketplacePath), `${JSON.stringify({ ...marketplace, plugins: filtered }, null, 2)}\n`, 'utf8');
+  return { path: marketplacePath, before: existing, after: `${JSON.stringify({ ...marketplace, plugins: filtered }, null, 2)}\n` };
 }
 
 export function createProjectAgentInstaller(input: { templateRoot?: string } = {}): ProjectAgentInstaller {
@@ -391,12 +402,25 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
       const recorded = manifest.files[file.destination];
       findings.push({ path: file.destination, status: recorded?.sha256 === digest(current) ? 'present' : 'conflict' });
     }
+    if (input.agents.includes('codex')) {
+      const path = '.agents/plugins/marketplace.json';
+      const raw = await readOptionalFile(input.root, path);
+      if (raw === undefined) findings.push({ path, status: 'missing' });
+      else {
+        const desired = await desiredCodexMarketplace(templateRoot);
+        const expected = (desired.plugins as unknown[])[0];
+        const marketplace = parseJsonObject(raw, 'CODEX_MARKETPLACE_INVALID', 'Codex marketplace');
+        const matches = codexMarketplaceMatches(marketplace);
+        findings.push({ path, status: matches.length === 0 ? 'missing' : matches.length === 1 && sameJson(matches[0], expected) ? 'present' : 'conflict' });
+      }
+    }
     return findings;
   }
 
   async function sync(input: { root: string; agents: AgentSelection; domainSkills?: DomainSkillSelection }): Promise<ProjectAgentSyncResult> {
     const root = resolve(input.root);
-    const manifest = parseManifest(await readOptionalFile(root, manifestRelativePath));
+    const manifestBefore = await readOptionalFile(root, manifestRelativePath);
+    const manifest = parseManifest(manifestBefore);
     const hadManagedMcpAgentBeforeSync = Object.values(manifest.files).some(
       (record) => record.agent === 'claude' || record.agent === 'codebuddy',
     );
@@ -408,7 +432,6 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
     const unchanged: string[] = [];
 
     for (const { file, content } of sources) {
-      await ensureSafeFileParent(root, file.destination);
       const current = await readOptionalFile(root, file.destination);
       if (current === undefined) continue;
       if (current === content) {
@@ -421,10 +444,10 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
     }
 
     let mcpContent: string | undefined;
+    let mcpBefore: string | undefined;
     if (input.agents.includes('claude') || input.agents.includes('codebuddy')) {
-      await ensureSafeFileParent(root, mcpRelativePath);
-      const existing = await readOptionalFile(root, mcpRelativePath);
-      if (!existing) {
+      const existing = mcpBefore = await readOptionalFile(root, mcpRelativePath);
+      if (existing === undefined) {
         mcpContent = `${JSON.stringify({ mcpServers: { 'team-sdd': teamSddMcpServer } }, null, 2)}\n`;
       } else {
         const config = parseJsonObject(existing, 'MCP_CONFIG_INVALID', 'Project .mcp.json');
@@ -443,10 +466,10 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
     }
 
     let cursorMcpContent: string | undefined;
+    let cursorMcpBefore: string | undefined;
     if (input.agents.includes('cursor')) {
-      await ensureSafeFileParent(root, cursorMcpRelativePath);
-      const existing = await readOptionalFile(root, cursorMcpRelativePath);
-      if (!existing) {
+      const existing = cursorMcpBefore = await readOptionalFile(root, cursorMcpRelativePath);
+      if (existing === undefined) {
         cursorMcpContent = `${JSON.stringify({ mcpServers: { 'team-sdd': teamSddMcpServer } }, null, 2)}\n`;
       } else {
         const config = parseJsonObject(existing, 'CURSOR_MCP_CONFIG_INVALID', 'Project .cursor/mcp.json');
@@ -465,10 +488,10 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
     }
 
     let claudeSettingsContent: string | undefined;
+    let claudeSettingsBefore: string | undefined;
     if (input.agents.includes('claude')) {
-      await ensureSafeFileParent(root, claudeSettingsRelativePath);
-      const existing = await readOptionalFile(root, claudeSettingsRelativePath);
-      if (!existing) {
+      const existing = claudeSettingsBefore = await readOptionalFile(root, claudeSettingsRelativePath);
+      if (existing === undefined) {
         claudeSettingsContent = `${JSON.stringify({ hooks: { PreToolUse: [teamSddClaudeGuardHook] } }, null, 2)}\n`;
       } else {
         const settings = parseJsonObject(existing, 'CLAUDE_SETTINGS_INVALID', 'Project .claude/settings.json');
@@ -481,13 +504,24 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
         if (preToolUse !== undefined && !Array.isArray(preToolUse)) {
           throw new DomainError('CLAUDE_SETTINGS_INVALID', 'Project .claude/settings.json hooks.PreToolUse must be an array.');
         }
-        if (!hasTeamSddClaudeGuardHook(settings)) {
-          const existingPreToolUse = Array.isArray(preToolUse) ? preToolUse : [];
+        let migrated = false;
+        const existingPreToolUse = (Array.isArray(preToolUse) ? preToolUse : []).map((entry: unknown) => {
+          if (!manifest.managedEntries?.claudeGuardHook || manifest.managedEntries.claudeGuardHookPortable || !entry || typeof entry !== 'object') return entry;
+          const record = entry as Record<string, unknown>;
+          if (record.matcher !== claudePreToolUseMatcher || !Array.isArray(record.hooks)) return entry;
+          const hooks = record.hooks.map((hook: unknown) => {
+            if (!sameJson(hook, legacyClaudeGuardHookEntry)) return hook;
+            migrated = true;
+            return teamSddClaudeGuardHookEntry;
+          });
+          return { ...record, hooks };
+        });
+        if (migrated || !hasTeamSddClaudeGuardHook(settings)) {
           claudeSettingsContent = `${JSON.stringify({
             ...settings,
             hooks: {
               ...hooksRecord,
-              PreToolUse: [...existingPreToolUse, teamSddClaudeGuardHook],
+              PreToolUse: migrated ? existingPreToolUse : [...existingPreToolUse, teamSddClaudeGuardHook],
             },
           }, null, 2)}\n`;
         }
@@ -495,29 +529,35 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
     }
 
     let marketplaceContent: string | undefined;
+    let marketplaceBefore: string | undefined;
     if (input.agents.includes('codex')) {
       const marketplacePath = '.agents/plugins/marketplace.json';
-      await ensureSafeFileParent(root, marketplacePath);
-      const templateMarketplace = parseJsonObject(await readFile(join(templateRoot, 'codex/plugins/marketplace.json'), 'utf8'), 'CODEX_MARKETPLACE_INVALID', 'Template Codex marketplace');
+      const templateMarketplace = await desiredCodexMarketplace(templateRoot);
       const desiredPlugin = (templateMarketplace.plugins as unknown[])[0];
-      const existing = await readOptionalFile(root, marketplacePath);
-      if (!existing) {
+      const existing = marketplaceBefore = await readOptionalFile(root, marketplacePath);
+      if (existing === undefined) {
         marketplaceContent = `${JSON.stringify(templateMarketplace, null, 2)}\n`;
       } else {
         const marketplace = parseJsonObject(existing, 'CODEX_MARKETPLACE_INVALID', 'Codex marketplace');
-        if (!Array.isArray(marketplace.plugins)) throw new DomainError('CODEX_MARKETPLACE_INVALID', 'Codex marketplace plugins must be an array.');
-        const matches = marketplace.plugins.filter((plugin) => typeof plugin === 'object' && plugin !== null && (plugin as { name?: unknown }).name === 'team-sdd');
+        const matches = codexMarketplaceMatches(marketplace);
+        const plugins = marketplace.plugins as unknown[];
+        if (matches.length > 1) throw new DomainError('CODEX_MARKETPLACE_CONFLICT', 'Codex marketplace defines multiple team-sdd plugins.');
         if (matches.length > 0 && !sameJson(matches[0], desiredPlugin)) {
           if (!isLegacyTeamSddMarketplacePlugin(matches[0])) {
             throw new DomainError('CODEX_MARKETPLACE_CONFLICT', 'Codex marketplace already defines a different team-sdd plugin.');
           }
           marketplaceContent = `${JSON.stringify({
             ...marketplace,
-            plugins: marketplace.plugins.map((plugin) => plugin === matches[0] ? desiredPlugin : plugin),
+            plugins: plugins.map((plugin) => plugin === matches[0] ? desiredPlugin : plugin),
           }, null, 2)}\n`;
         }
-        if (matches.length === 0) marketplaceContent = `${JSON.stringify({ ...marketplace, plugins: [...marketplace.plugins, desiredPlugin] }, null, 2)}\n`;
+        if (matches.length === 0) marketplaceContent = `${JSON.stringify({ ...marketplace, plugins: [...plugins, desiredPlugin] }, null, 2)}\n`;
       }
+    }
+
+    const edits: { path: string; before: string | undefined; after: string }[] = [];
+    function stageSyncFile(path: string, after: string, before: string | undefined): void {
+      if (after !== before) edits.push({ path, before, after });
     }
 
     for (const { file, content } of sources) {
@@ -526,12 +566,15 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
         manifest.files[file.destination] = { sha256: digest(content), agent: file.agent };
         continue;
       }
-      await writeFile(join(root, file.destination), content, 'utf8');
+      if (current !== undefined && manifest.files[file.destination]?.sha256 !== digest(current)) {
+        throw new DomainError('AGENT_FILE_CONFLICT', `Agent file changed during sync: ${file.destination}`);
+      }
+      stageSyncFile(file.destination, content, current);
       manifest.files[file.destination] = { sha256: digest(content), agent: file.agent };
       installed.push(file.destination);
     }
     if (mcpContent) {
-      await writeFile(join(root, mcpRelativePath), mcpContent, 'utf8');
+      stageSyncFile(mcpRelativePath, mcpContent, mcpBefore);
       manifest.managedEntries = { ...manifest.managedEntries, mcp: true };
     } else if (
       (input.agents.includes('claude') || input.agents.includes('codebuddy'))
@@ -544,15 +587,15 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
       };
     }
     if (cursorMcpContent) {
-      await writeFile(join(root, cursorMcpRelativePath), cursorMcpContent, 'utf8');
+      stageSyncFile(cursorMcpRelativePath, cursorMcpContent, cursorMcpBefore);
       manifest.managedEntries = { ...manifest.managedEntries, cursorMcp: true };
     }
     if (claudeSettingsContent) {
-      await writeFile(join(root, claudeSettingsRelativePath), claudeSettingsContent, 'utf8');
-      manifest.managedEntries = { ...manifest.managedEntries, claudeGuardHook: true };
+      stageSyncFile(claudeSettingsRelativePath, claudeSettingsContent, claudeSettingsBefore);
+      manifest.managedEntries = { ...manifest.managedEntries, claudeGuardHook: true, claudeGuardHookPortable: true };
     }
     if (marketplaceContent) {
-      await writeFile(join(root, '.agents/plugins/marketplace.json'), marketplaceContent, 'utf8');
+      stageSyncFile('.agents/plugins/marketplace.json', marketplaceContent, marketplaceBefore);
       manifest.managedEntries = { ...manifest.managedEntries, codexMarketplace: true };
     } else if (input.agents.includes('codex') && manifest.managedEntries?.codexMarketplace === undefined) {
       manifest.managedEntries = {
@@ -563,45 +606,110 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
     }
 
     manifest.domainSkills = domainSkills;
-    await ensureSafeFileParent(root, manifestRelativePath);
-    await writeFile(join(root, manifestRelativePath), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    stageSyncFile(manifestRelativePath, `${JSON.stringify(manifest, null, 2)}\n`, manifestBefore);
+    const applied: typeof edits = [];
+    try {
+      for (const edit of edits) {
+        await ensureSafeFileParent(root, edit.path);
+        if (await readOptionalFile(root, edit.path) !== edit.before) {
+          throw new DomainError('AGENT_FILE_CONFLICT', `Agent file changed during sync: ${edit.path}`);
+        }
+        const target = join(root, edit.path);
+        if (edit.before === undefined) await writeFile(target, edit.after, { encoding: 'utf8', flag: 'wx' });
+        else await replaceTextFile(target, edit.after);
+        applied.push(edit);
+      }
+    } catch (error) {
+      const rollbackErrors: unknown[] = [];
+      for (const edit of applied.reverse()) {
+        try {
+          if (await readOptionalFile(root, edit.path) !== edit.after) {
+            throw new DomainError('AGENT_FILE_CONFLICT', `Agent file changed before rollback: ${edit.path}`);
+          }
+          const target = join(root, edit.path);
+          if (edit.before === undefined) await unlink(target);
+          else await replaceTextFile(target, edit.before);
+        } catch (rollbackError) {
+          rollbackErrors.push(rollbackError);
+        }
+      }
+      if (rollbackErrors.length) {
+        throw new DomainError('AGENT_SYNC_ROLLBACK_FAILED', `Agent sync failed and could not fully restore the original files: ${[error, ...rollbackErrors].map(String).join('; ')}`);
+      }
+      throw error;
+    }
     return { installed, unchanged, warnings: [] };
   }
 
-  async function removePaths(root: string, manifest: AgentInstallManifest, targets: readonly string[]): Promise<ProjectAgentRemoveResult> {
+  async function applyRemoval(
+    root: string,
+    manifest: AgentInstallManifest,
+    manifestBefore: string | undefined,
+    targets: readonly string[],
+    configEdits: readonly RemovalEdit[] = [],
+  ): Promise<ProjectAgentRemoveResult> {
     const removed: string[] = [];
     const skipped: string[] = [];
-
+    const edits = [...configEdits];
     for (const target of targets) {
       const record = manifest.files[target];
       if (!record) continue;
       const current = await readOptionalFile(root, target);
-      if (current === undefined) continue;
-      if (digest(current) !== record.sha256) {
-        throw new DomainError('AGENT_FILE_CONFLICT', `Refusing to remove user-modified Agent file: ${target}`);
-      }
-    }
-
-    for (const target of targets) {
-      const record = manifest.files[target];
-      if (!record) continue;
-      const current = await readOptionalFile(root, target);
-      if (current !== undefined) {
-        await unlink(join(root, target));
-        await removeEmptyManagedAncestors(root, target);
-        removed.push(target);
-      } else {
+      if (current === undefined) {
         skipped.push(target);
+      } else {
+        if (digest(current) !== record.sha256) {
+          throw new DomainError('AGENT_FILE_CONFLICT', `Refusing to remove user-modified Agent file: ${target}`);
+        }
+        edits.push({ path: target, before: current });
+        removed.push(target);
       }
       delete manifest.files[target];
     }
+    if (manifestBefore !== undefined && (targets.length > 0 || configEdits.length > 0)) {
+      edits.push({ path: manifestRelativePath, before: manifestBefore, after: `${JSON.stringify(manifest, null, 2)}\n` });
+    }
 
+    const applied: RemovalEdit[] = [];
+    try {
+      for (const edit of edits) {
+        if (await readOptionalFile(root, edit.path) !== edit.before) {
+          throw new DomainError('AGENT_FILE_CONFLICT', `Agent file changed during removal: ${edit.path}`);
+        }
+        const path = join(root, edit.path);
+        if (edit.after === undefined) {
+          await unlink(path);
+          applied.push(edit);
+        } else {
+          applied.push(edit); // A failed write may already have truncated the file.
+          await writeFile(path, edit.after, 'utf8');
+        }
+      }
+    } catch (error) {
+      const rollbackErrors: unknown[] = [];
+      for (const edit of applied.reverse()) {
+        try {
+          await assertSafeFile(root, edit.path);
+          await writeFile(join(root, edit.path), edit.before, {
+            encoding: 'utf8', flag: edit.after === undefined ? 'wx' : 'w',
+          });
+        } catch (rollbackError) {
+          rollbackErrors.push(rollbackError);
+        }
+      }
+      if (rollbackErrors.length) {
+        throw new DomainError('AGENT_REMOVAL_ROLLBACK_FAILED', `Agent removal failed and could not fully restore the original files: ${[error, ...rollbackErrors].map(String).join('; ')}`);
+      }
+      throw error;
+    }
+    for (const target of removed) await removeEmptyManagedAncestors(root, target);
     return { removed, skipped };
   }
 
   async function remove(input: { root: string; agents: AgentSelection }): Promise<ProjectAgentRemoveResult> {
     const root = resolve(input.root);
-    const manifest = parseManifest(await readOptionalFile(root, manifestRelativePath));
+    const manifestBefore = await readOptionalFile(root, manifestRelativePath);
+    const manifest = parseManifest(manifestBefore);
     const toRemove = Object.entries(manifest.files)
       .filter(([, record]) => record.agent !== 'shared' && input.agents.includes(record.agent))
       .map(([path]) => path);
@@ -610,60 +718,52 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
       return agent === 'claude' || agent === 'codebuddy';
     });
 
-    const result = await removePaths(root, manifest, toRemove);
+    const removing = new Set(toRemove);
+    const configEdits: RemovalEdit[] = [];
+    const stage = (edit: RemovalEdit | undefined) => { if (edit) configEdits.push(edit); };
 
     const remainingAgents = new Set<AgentName>();
-    for (const record of Object.values(manifest.files)) {
-      if (record.agent !== 'shared') remainingAgents.add(record.agent);
+    for (const [path, record] of Object.entries(manifest.files)) {
+      if (!removing.has(path) && record.agent !== 'shared') remainingAgents.add(record.agent);
     }
 
     if (input.agents.includes('claude') && manifest.managedEntries?.claudeGuardHook) {
-      await removeClaudeGuardHook(root);
+      stage(await planClaudeGuardRemoval(root, manifest.managedEntries.claudeGuardHookPortable === true));
       delete manifest.managedEntries.claudeGuardHook;
+      delete manifest.managedEntries.claudeGuardHookPortable;
     }
     const ownsMcp = manifest.managedEntries?.mcp === true
       || (manifest.managedEntries?.mcp === undefined && removedMcpAgent);
     if ((input.agents.includes('claude') || input.agents.includes('codebuddy'))
       && !remainingAgents.has('claude') && !remainingAgents.has('codebuddy')
       && ownsMcp) {
-      await removeManagedMcpServer(root, mcpRelativePath);
+      stage(await planMcpRemoval(root, mcpRelativePath));
       if (manifest.managedEntries) delete manifest.managedEntries.mcp;
     }
     if (input.agents.includes('cursor') && manifest.managedEntries?.cursorMcp) {
-      await removeManagedMcpServer(root, cursorMcpRelativePath);
+      stage(await planMcpRemoval(root, cursorMcpRelativePath));
       delete manifest.managedEntries.cursorMcp;
     }
     const ownsCodexMarketplace = manifest.managedEntries?.codexMarketplace === true
       || (manifest.managedEntries?.codexMarketplace === undefined && toRemove.includes(codexPluginManifestPath));
     if (input.agents.includes('codex') && ownsCodexMarketplace) {
-      await removeCodexMarketplacePlugin(root, templateRoot);
+      stage(await planCodexMarketplaceRemoval(root, templateRoot));
       if (manifest.managedEntries) delete manifest.managedEntries.codexMarketplace;
     }
 
-    if (await readOptionalFile(root, manifestRelativePath) !== undefined) {
-      await ensureSafeFileParent(root, manifestRelativePath);
-      await writeFile(join(root, manifestRelativePath), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-    }
-
-    return result;
+    return applyRemoval(root, manifest, manifestBefore, toRemove, configEdits);
   }
 
   async function prune(input: { root: string }): Promise<ProjectAgentRemoveResult> {
     const root = resolve(input.root);
-    const manifest = parseManifest(await readOptionalFile(root, manifestRelativePath));
+    const manifestBefore = await readOptionalFile(root, manifestRelativePath);
+    const manifest = parseManifest(manifestBefore);
     const activeAgents = agentNames.filter((agent) => Object.values(manifest.files).some((record) => record.agent === agent));
     const activeDomainSkills = resolveDomainSkills(undefined, manifest);
     const expectedPaths = new Set(outputFiles(templateRoot, activeAgents, activeDomainSkills).map((file) => file.destination));
     const stalePaths = Object.keys(manifest.files).filter((path) => !expectedPaths.has(path));
 
-    const result = await removePaths(root, manifest, stalePaths);
-
-    if (stalePaths.length > 0 && await readOptionalFile(root, manifestRelativePath) !== undefined) {
-      await ensureSafeFileParent(root, manifestRelativePath);
-      await writeFile(join(root, manifestRelativePath), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-    }
-
-    return result;
+    return applyRemoval(root, manifest, manifestBefore, stalePaths);
   }
 
   return { sync, inspect, remove, prune };

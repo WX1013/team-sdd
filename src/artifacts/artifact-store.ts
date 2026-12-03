@@ -1,9 +1,11 @@
+import { markdownSections, visibleMarkdown } from '../markdown/structure.js';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DomainError } from '../domain/errors.js';
 import { independentReviewClause } from '../runtime/review-policy.js';
-import type { ApprovalArtifact, DeliveryId, DeliveryMetadata, SpecId } from '../domain/types.js';
+import { parseDeliveryId, parseSpecId, type ApprovalArtifact, type DeliveryId, type DeliveryMetadata, type SpecId } from '../domain/types.js';
+import { assertProjectPath } from '../storage/project-paths.js';
 
 export type ArtifactKind = ApprovalArtifact | 'plan' | 'check';
 
@@ -14,7 +16,7 @@ export type ArtifactReference = {
 };
 
 export function deliveryDirectory(root: string, deliveryId: DeliveryId): string {
-  return join(root, 'sdd', 'deliveries', deliveryId);
+  return join(root, 'sdd', 'deliveries', parseDeliveryId(deliveryId));
 }
 
 export function requirementPath(root: string, deliveryId: DeliveryId): string {
@@ -30,7 +32,7 @@ export function deliveryCheckPath(root: string, deliveryId: DeliveryId): string 
 }
 
 export function specDirectory(root: string, deliveryId: DeliveryId, specId: SpecId): string {
-  return join(deliveryDirectory(root, deliveryId), 'specs', specId);
+  return join(deliveryDirectory(root, deliveryId), 'specs', parseSpecId(specId));
 }
 
 function specArtifactPath(root: string, deliveryId: DeliveryId, specId: SpecId, file: 'spec.md' | 'plan.md' | 'check.md'): string {
@@ -38,10 +40,10 @@ function specArtifactPath(root: string, deliveryId: DeliveryId, specId: SpecId, 
 }
 
 export function validateRequiredSections(markdown: string, sections: readonly string[]): string[] {
-  const findings = sections
-    .filter((section) => !new RegExp(`^##\\s+${section.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'm').test(markdown))
-    .map((section) => `Missing required section: ${section}`);
-  const placeholder = markdown.match(/\b(TBD|TODO)\b/i)?.[1];
+  const visible = visibleMarkdown(markdown);
+  const headings = new Set(markdownSections(visible, () => true).map(({ title }) => title));
+  const findings = sections.filter((section) => !headings.has(section)).map((section) => `Missing required section: ${section}`);
+  const placeholder = visible.match(/\b(TBD|TODO)\b/i)?.[1];
   if (placeholder) {
     findings.push(`Artifact contains prohibited placeholder: ${placeholder.toUpperCase()}`);
   }
@@ -56,6 +58,10 @@ export class ArtifactStore {
   constructor(private readonly root: string) {}
 
   path(reference: ArtifactReference): string {
+    if (!['requirement', 'design', 'spec', 'plan', 'check'].includes(reference.kind)) {
+      throw new DomainError('ARTIFACT_KIND_INVALID', 'Unsupported workflow artifact kind.');
+    }
+    if (reference.specId !== undefined) parseSpecId(reference.specId);
     if (reference.kind === 'requirement') return requirementPath(this.root, reference.deliveryId);
     if (reference.kind === 'design') return designPath(this.root, reference.deliveryId);
     if (reference.kind === 'check' && !reference.specId) return deliveryCheckPath(this.root, reference.deliveryId);
@@ -66,8 +72,10 @@ export class ArtifactStore {
   }
 
   async read(reference: ArtifactReference): Promise<string> {
+    const path = this.path(reference);
+    await assertProjectPath(this.root, path, 'file');
     try {
-      return await readFile(this.path(reference), 'utf8');
+      return await readFile(path, 'utf8');
     } catch (error) {
       throw new DomainError('ARTIFACT_MISSING', `Unable to read ${reference.kind} artifact: ${String(error)}`);
     }
@@ -81,19 +89,34 @@ export class ArtifactStore {
     return (await this.hash(reference)) === approvedHash;
   }
 
-  async hashSpecSet(delivery: DeliveryMetadata): Promise<`sha256:${string}`> {
-    const parts = await Promise.all(
-      [...delivery.specs]
-        .sort((left, right) => left.id.localeCompare(right.id))
-        .map(async (spec) => `${spec.id}:${await this.hash({ deliveryId: delivery.id, specId: spec.id, kind: 'spec' })}`),
-    );
-    return sha256(parts.join('\n'));
+  private async specHashParts(delivery: DeliveryMetadata) {
+    if (delivery.specs.length === 0) throw new DomainError('SPEC_PACK_MISSING', 'No Spec Packs to hash.');
+    return Promise.all(delivery.specs.map(async ({ id }) => ({ id, hash: await this.hash({ deliveryId: delivery.id, specId: id, kind: 'spec' }) })));
   }
 
-  async createSpecTemplate(deliveryId: DeliveryId, specId: SpecId, acceptanceCriteria: readonly string[]): Promise<void> {
+  async hashSpecSet(delivery: DeliveryMetadata): Promise<`sha256:${string}`> {
+    return this.hashSortedSpecParts(await this.specHashParts(delivery));
+  }
+
+  private hashSortedSpecParts(parts: { id: SpecId; hash: string }[], compare: (a: string, b: string) => number = (a, b) => a < b ? -1 : a > b ? 1 : 0) {
+    return sha256([...parts].sort((a, b) => compare(a.id, b.id)).map(({ id, hash }) => `${id}:${hash}`).join('\n'));
+  }
+
+  async hasCurrentSpecSetHash(delivery: DeliveryMetadata, approvedHash: string): Promise<boolean> {
+    const parts = await this.specHashParts(delivery);
+    if (this.hashSortedSpecParts(parts) === approvedHash) return true;
+    // Verify legacy approvals without silently rewriting their recorded hashes.
+    return this.hashSortedSpecParts(parts, (a, b) => a.localeCompare(b, 'en')) === approvedHash
+      || this.hashSortedSpecParts(parts, (a, b) => a.localeCompare(b)) === approvedHash;
+  }
+
+  async createSpecTemplate(deliveryId: DeliveryId, specId: SpecId, acceptanceCriteria: readonly string[], dependencies: readonly SpecId[] = []): Promise<void> {
     const path = specArtifactPath(this.root, deliveryId, specId, 'spec.md');
+    await assertProjectPath(this.root, path, 'file');
     await mkdir(join(path, '..'), { recursive: true });
+    await assertProjectPath(this.root, path, 'file');
     const criteria = acceptanceCriteria.length === 0 ? '- AC-001' : acceptanceCriteria.map((criterion) => `- ${criterion}`).join('\n');
-    await writeFile(path, `# Spec\n\n## Goal\n\n\n## Requirement Sources\n\n\n## Scope\n\n\n## Out of Scope\n\n\n## Acceptance Criteria\n\n${criteria}\n\n## Dependencies\n\nNone\n\n## Constraints\n\n${independentReviewClause}\n\n## Expected Impact\n\n`, 'utf8');
+    const dependencyList = dependencies.length ? dependencies.map((id) => `- ${parseSpecId(id)}`).join('\n') : 'None';
+    await writeFile(path, `# Spec\n\n## Goal\n\n\n## Requirement Sources\n\n\n## Scope\n\n\n## Out of Scope\n\n\n## Acceptance Criteria\n\n${criteria}\n\n## Dependencies\n\n${dependencyList}\n\n## Constraints\n\n${independentReviewClause}\n\n## Expected Impact\n\n`, { encoding: 'utf8', flag: 'wx' });
   }
 }

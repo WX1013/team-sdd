@@ -28,6 +28,22 @@ const application: DeliveryMetadata = {
 };
 
 describe('Requirement and Design Gates', () => {
+  it.each(['requirement', 'design'] as const)('rejects an approved but empty %s artifact', async (kind) => {
+    const root = await createRoot();
+    const artifacts = new ArtifactStore(root);
+    const ref = { deliveryId: application.id, kind };
+    const path = artifacts.path(ref);
+    await mkdir(join(path, '..'), { recursive: true });
+    await writeFile(path, '');
+    const approved = {
+      ...application, approvals: { [kind]: { artifact: kind, hash: await artifacts.hash(ref), actorType: 'human' as const, approvedBy: 'reviewer', approvedAt: new Date().toISOString() } },
+    };
+    const evaluate = kind === 'requirement' ? evaluateRequirementGate : evaluateDesignGate;
+    await expect(evaluate({ delivery: approved, artifacts })).resolves.toMatchObject({ ok: false });
+    await rm(path);
+    await expect(evaluate({ delivery: approved, artifacts })).resolves.toMatchObject({ ok: false });
+  });
+
   it('reports a missing baseline and human approval as separate Requirement findings', async () => {
     const root = await createRoot();
     const path = requirementPath(root, 'DLV-001');
@@ -78,6 +94,15 @@ describe('Requirement and Design Gates', () => {
       ok: false,
       findings: expect.arrayContaining([expect.objectContaining({ code: 'REQUIREMENT_BLOCKING_QUESTION' })]),
     });
+  });
+
+  it('does not read a pending status from outside the Questions section', async () => {
+    const root = await createRoot();
+    const path = requirementPath(root, application.id);
+    await mkdir(join(path, '..'), { recursive: true });
+    await writeFile(path, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Questions\n\nStatus: resolved\n\n## Baseline\n\nStatus: pending release');
+    const result = await evaluateRequirementGate({ delivery: application, artifacts: new ArtifactStore(root) });
+    expect(result).toMatchObject({ ok: false, findings: [expect.objectContaining({ code: 'REQUIREMENT_APPROVAL_MISSING' })] });
   });
 
   it('skips Design only for a feature change with an explicit false decision', async () => {

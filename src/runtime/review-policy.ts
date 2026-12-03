@@ -1,3 +1,4 @@
+import { markdownSections, visibleMarkdown } from '../markdown/structure.js';
 import type { Activity } from './next-context.js';
 
 /**
@@ -30,16 +31,18 @@ export const independentReviewInstructions: readonly string[] = [
 
 /** Validate a structured report, not the authenticity of the referenced host record. */
 export function independentReviewErrors(markdown: string): string[] {
-  const heading = /^##[ \t]+Independent Review[ \t]*$/m.exec(markdown);
-  if (!heading) return ['Missing ## Independent Review section.'];
-  const tail = markdown.slice(heading.index + heading[0].length);
-  const body = tail.split(/^##[ \t]+/m)[0] ?? '';
-  const value = (name: string) => new RegExp(`^${name}:[ \\t]*(.*\\S)[ \\t]*$`, 'm').exec(body)?.[1]?.trim() ?? '';
+  const sections = markdownSections(visibleMarkdown(markdown), (title) => title.toLowerCase() === independentReviewSection.toLowerCase());
+  if (sections.length !== 1) return ['Expected exactly one ## Independent Review section.'];
+  const body = sections[0]!.body;
+  const value = (name: string) => {
+    const matches = [...body.matchAll(new RegExp(`^[ \\t]*(?:[-*+] +)?${name}:[ \\t]*(.*)$`, 'gmi'))];
+    return matches.length === 1 ? matches[0]?.[1]?.trim() ?? '' : '';
+  };
   const errors: string[] = [];
   for (const name of independentReviewFields) {
-    if (!value(name) || /^(unknown|none|n\/a|pending)$/i.test(value(name))) errors.push(`Missing meaningful ${name}.`);
+    if (!value(name) || /^(unknown|none|n\/a|pending|<[^>]+>)$/i.test(value(name))) errors.push(`Missing meaningful ${name}.`);
   }
-  if (!/^independent-subagent[ \t]+\S+/i.test(value('Reviewer'))) errors.push('Reviewer must identify an independent-subagent and its host identity.');
+  if (!/^independent-subagent[ \t]+[^\s<>]+/i.test(value('Reviewer'))) errors.push('Reviewer must identify an independent-subagent and its host identity.');
   if (value('Result') !== 'PASS' || value('Blocking Issues') !== '0') errors.push('Independent review must PASS with zero blocking issues.');
   return errors;
 }

@@ -45,4 +45,20 @@ describe('Spec Pack creation', () => {
     });
     await expect(readFile(join(root, 'sdd/deliveries/DLV-001/specs/SP-001/spec.md'), 'utf8')).resolves.toContain('## Acceptance Criteria');
   });
+
+  it('writes declared dependencies and never overwrites a pre-existing Spec', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await enterSpec(service, root);
+    const deliveryId = 'DLV-001';
+    await service.createSpecPack({ deliveryId, id: 'SP-001', title: 'Base' });
+    await service.createSpecPack({ deliveryId, id: 'SP-002', title: 'Dependent', dependencies: ['SP-001'] });
+    const path = (id: string) => join(root, 'sdd/deliveries', deliveryId, 'specs', id, 'spec.md');
+    await expect(readFile(path('SP-002'), 'utf8')).resolves.toContain('## Dependencies\n\n- SP-001');
+    await mkdir(join(path('SP-003'), '..'), { recursive: true });
+    await writeFile(path('SP-003'), '# Existing draft');
+    await expect(service.createSpecPack({ deliveryId, id: 'SP-003', title: 'Existing' })).rejects.toMatchObject({ code: 'EEXIST' });
+    await expect(readFile(path('SP-003'), 'utf8')).resolves.toBe('# Existing draft');
+    expect((await service.getStatus({ deliveryId })).delivery.specs).toHaveLength(2);
+  });
 });

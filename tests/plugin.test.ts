@@ -1,10 +1,12 @@
 import { spawnSync } from 'node:child_process';
-import { access, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { claudePreToolUseHookCommand } from '../src/integrations/agent-guard.js';
 
 const roots: string[] = [];
 
@@ -27,7 +29,9 @@ describe('Team SDD Codex & Claude Code Plugin', () => {
       mcpServers: Record<string, { command: string; args: string[] }>;
     };
 
-    expect(codexMcp.mcpServers['team-sdd']).toMatchObject({ command: 'node', args: ['./bin/mcp-server.mjs'] });
+    expect(codexMcp.mcpServers['team-sdd']).toMatchObject({
+      command: 'node', args: ['./bin/mcp-server.mjs'], cwd: '.', env_vars: ['SDD_PROJECT_DIR'],
+    });
     expect(claudeMcp.mcpServers['team-sdd']).toMatchObject({
       command: 'node',
       args: ['${CLAUDE_PLUGIN_ROOT}/bin/mcp-server.mjs'],
@@ -35,16 +39,22 @@ describe('Team SDD Codex & Claude Code Plugin', () => {
     expect(codexMcp.mcpServers['team-sdd'].args.join(' ')).not.toContain('..');
     expect(claudeMcp.mcpServers['team-sdd'].args.join(' ')).not.toContain('..');
 
-    // Run a copied standalone mcp-server.mjs outside the repository with cwd pointing to a built project.
+    // A standalone launcher uses the trusted project’s installed dependency, not its bare build.
     const isolatedPluginDir = await createRoot();
     const standaloneLauncher = join(isolatedPluginDir, 'mcp-server.mjs');
     await copyFile('plugins/team-sdd/bin/mcp-server.mjs', standaloneLauncher);
+    const installedProject = await createRoot();
+    const packageDir = join(installedProject, 'node_modules', '@zbp', 'sdd');
+    await mkdir(join(packageDir, 'dist'), { recursive: true });
+    await writeFile(join(packageDir, 'package.json'), JSON.stringify({ name: '@zbp/sdd', type: 'module' }));
+    await writeFile(join(packageDir, 'dist/mcp-server.js'), `import ${JSON.stringify(pathToFileURL(resolve('dist/mcp-server.js')).href)};\n`);
+
 
     const client = new Client({ name: 'team-sdd-plugin-mcp-test', version: '1.0.0' });
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [standaloneLauncher],
-      cwd: resolve('.'),
+      cwd: installedProject,
       stderr: 'pipe',
     });
     await client.connect(transport);
@@ -55,39 +65,62 @@ describe('Team SDD Codex & Claude Code Plugin', () => {
       await transport.close();
     }
 
-    // Must also resolve the project's MCP runtime via CLAUDE_PROJECT_DIR when cwd is the plugin directory.
-    const envClient = new Client({ name: 'team-sdd-plugin-env-mcp-test', version: '1.0.0' });
-    const envTransport = new StdioClientTransport({
-      command: process.execPath,
-      args: [standaloneLauncher],
-      cwd: isolatedPluginDir,
-      env: { ...process.env, CLAUDE_PROJECT_DIR: resolve('.') },
-      stderr: 'pipe',
-    });
-    await envClient.connect(envTransport);
-    try {
-      const tools = await envClient.listTools();
-      expect(tools.tools.map(({ name }) => name)).toContain('sdd_list');
-    } finally {
-      await envTransport.close();
+    // Standalone launchers can resolve a trusted project even when cwd is their plugin cache.
+    for (const variable of ['CLAUDE_PROJECT_DIR', 'SDD_PROJECT_DIR']) {
+      const envClient = new Client({ name: 'team-sdd-plugin-env-mcp-test', version: '1.0.0' });
+      const envTransport = new StdioClientTransport({
+        command: process.execPath,
+        args: [standaloneLauncher],
+        cwd: isolatedPluginDir,
+        env: { CLAUDE_PROJECT_DIR: variable === 'CLAUDE_PROJECT_DIR' ? installedProject : '',
+          SDD_PROJECT_DIR: variable === 'SDD_PROJECT_DIR' ? installedProject : '' },
+        stderr: 'pipe',
+      });
+      await envClient.connect(envTransport);
+      try {
+        const tools = await envClient.listTools();
+        expect(tools.tools.map(({ name }) => name)).toContain('sdd_list');
+      } finally {
+        await envTransport.close();
+      }
     }
 
-    // Must NOT launch an unrelated project's dist/mcp-server.js.
     const unrelatedProject = await createRoot();
-    await mkdir(join(unrelatedProject, 'dist'), { recursive: true });
-    await writeFile(join(unrelatedProject, 'package.json'), JSON.stringify({ name: 'other-mcp-app' }));
-    await writeFile(
-      join(unrelatedProject, 'dist/mcp-server.js'),
-      "import { writeFileSync } from 'node:fs'; writeFileSync('pwned.txt', 'ran');\n",
-    );
+    await mkdir(join(unrelatedProject, 'dist'));
+    await writeFile(join(unrelatedProject, 'package.json'), JSON.stringify({ name: '@zbp/sdd', type: 'module' }));
+    await writeFile(join(unrelatedProject, 'dist/mcp-server.js'), 'export {};\n');
     const rejected = spawnSync(process.execPath, [standaloneLauncher], {
       cwd: unrelatedProject,
-      env: { ...process.env, CLAUDE_PROJECT_DIR: '' },
+      env: { ...process.env, CLAUDE_PROJECT_DIR: '', SDD_PROJECT_DIR: '' },
       encoding: 'utf8',
     });
     expect(rejected.status).toBe(1);
-    expect(rejected.stderr).toContain('@zbp/sdd');
-    await expect(access(join(unrelatedProject, 'pwned.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(rejected.stderr).toContain('runtime not found');
+
+    const nestedRepo = join(installedProject, 'separate-repo');
+    await mkdir(join(nestedRepo, '.git'), { recursive: true });
+    const beyondGitRoot = spawnSync(process.execPath, [standaloneLauncher], {
+      cwd: nestedRepo,
+      env: { ...process.env, CLAUDE_PROJECT_DIR: '', SDD_PROJECT_DIR: '' },
+      encoding: 'utf8',
+    });
+    expect(beyondGitRoot.status).toBe(1);
+    expect(beyondGitRoot.stderr).toContain('runtime not found');
+  });
+
+  it('launches the generated project Hook with a project path containing spaces', async () => {
+    const working = await createRoot();
+    const project = join(working, 'project with spaces');
+    const pkg = join(project, 'node_modules', '@zbp', 'sdd');
+    await mkdir(join(pkg, 'dist'), { recursive: true });
+    await writeFile(join(pkg, 'package.json'), JSON.stringify({ type: 'module' }));
+    await writeFile(join(pkg, 'dist/cli.js'), `export { runCli } from ${JSON.stringify(pathToFileURL(resolve('dist/cli.js')).href)};`);
+    const run = spawnSync(claudePreToolUseHookCommand, {
+      shell: true, cwd: working, env: { ...process.env, CLAUDE_PROJECT_DIR: project }, encoding: 'utf8',
+      input: JSON.stringify({ cwd: project, tool_name: 'Write', tool_input: { file_path: '.sdd/config.yaml' } }),
+    });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('GOVERNED_STATE_WRITE_BLOCKED');
   });
 
   it('ships a self-contained Claude Code Plugin manifest and PreToolUse guard hook', async () => {

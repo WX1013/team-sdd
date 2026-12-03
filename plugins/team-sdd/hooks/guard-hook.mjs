@@ -8,7 +8,7 @@ function resolveRealAncestor(target) {
   let current = absolute;
   while (true) {
     try {
-      const resolved = realpathSync(current);
+      const resolved = realpathSync.native(current);
       return trailing.length === 0 ? resolved : resolve(resolved, ...trailing.reverse());
     } catch {
       const parent = dirname(current);
@@ -19,15 +19,13 @@ function resolveRealAncestor(target) {
   }
 }
 
-function findSddProjectRoot(startDir) {
+function findSddProjectRoot(startDir, allowGitRoot = true) {
   let current = resolveRealAncestor(startDir);
   while (true) {
     if (existsSync(resolve(current, '.sdd')) || existsSync(resolve(current, 'sdd', 'deliveries'))) {
       return current;
     }
-    if (existsSync(resolve(current, '.git'))) {
-      return current;
-    }
+    if (existsSync(resolve(current, '.git'))) return allowGitRoot ? current : undefined;
     const parent = dirname(current);
     if (parent === current) return undefined;
     current = parent;
@@ -35,7 +33,11 @@ function findSddProjectRoot(startDir) {
 }
 
 function checkRelativeGovernedPath(normalizedRoot, normalizedTarget) {
-  const rel = relative(normalizedRoot, normalizedTarget).replaceAll('\\', '/');
+  const foldCase = process.platform === 'win32' || process.platform === 'darwin';
+  const rel = relative(
+    foldCase ? normalizedRoot.toLowerCase() : normalizedRoot,
+    foldCase ? normalizedTarget.toLowerCase() : normalizedTarget,
+  ).replaceAll('\\', '/');
   if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) {
     return { blocked: false };
   }
@@ -45,8 +47,8 @@ function checkRelativeGovernedPath(normalizedRoot, normalizedTarget) {
   if (/^sdd\/deliveries\/[^/]+\/delivery\.yaml$/i.test(rel)) {
     return { blocked: true, relativePath: rel, reason: 'delivery.yaml is Engine-managed workflow metadata.' };
   }
-  if (/^sdd\/deliveries\/[^/]+\/\.execution-selection\.lock(?:\/.*)?$/i.test(rel)) {
-    return { blocked: true, relativePath: rel, reason: 'Execution selection lock files are managed exclusively by Team SDD Core.' };
+  if (/^sdd\/deliveries\/[^/]+\/\.(?:execution-selection|workflow-mutation)\.lock(?:\/.*)?$/i.test(rel)) {
+    return { blocked: true, relativePath: rel, reason: 'Workflow mutation lock files are managed exclusively by Team SDD Core.' };
   }
   return { blocked: false, relativePath: rel };
 }
@@ -55,16 +57,19 @@ function isGovernedStatePath(root, targetPath) {
   if (typeof targetPath !== 'string' || !targetPath.trim()) return { blocked: false };
   const normalizedRoot = resolveRealAncestor(root);
   const rawTarget = isAbsolute(targetPath) ? resolve(targetPath) : resolve(normalizedRoot, targetPath);
-  const normalizedTarget = resolveRealAncestor(rawTarget);
-  const direct = checkRelativeGovernedPath(normalizedRoot, normalizedTarget);
+  const resolvedTarget = resolveRealAncestor(rawTarget);
+  const direct = checkRelativeGovernedPath(normalizedRoot, resolvedTarget);
   if (direct.blocked) return direct;
 
-  const projectRoot = findSddProjectRoot(normalizedRoot);
-  if (projectRoot && projectRoot !== normalizedRoot) {
-    const fromProjectRoot = checkRelativeGovernedPath(projectRoot, normalizedTarget);
-    if (fromProjectRoot.blocked) return fromProjectRoot;
+  const cwdProject = findSddProjectRoot(normalizedRoot);
+  for (const target of new Set([rawTarget, resolvedTarget])) {
+    const targetProject = findSddProjectRoot(dirname(target), false);
+    for (const project of [resolve(root), normalizedRoot, cwdProject, targetProject]) {
+      if (!project) continue;
+      const fromProject = checkRelativeGovernedPath(project, target);
+      if (fromProject.blocked) return fromProject;
+    }
   }
-
   return direct;
 }
 
@@ -96,7 +101,8 @@ let payload;
 try {
   payload = JSON.parse(raw);
 } catch {
-  process.exit(0);
+  process.stderr.write('[GUARD_PAYLOAD_INVALID] Expected a valid JSON hook payload.\n');
+  process.exit(2);
 }
 
 if (!payload || typeof payload !== 'object' || Array.isArray(payload)) process.exit(0);

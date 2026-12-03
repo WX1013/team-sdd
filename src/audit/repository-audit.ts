@@ -1,8 +1,7 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
-import { ArtifactStore } from '../artifacts/artifact-store.js';
+import { ArtifactStore, sha256 } from '../artifacts/artifact-store.js';
 import { detectCheckPreset, readProjectConfig, resolveProjectCheckCommands, type ProjectConfig } from '../config/project-config.js';
 import { transitionDelivery, transitionSpec } from '../domain/transitions.js';
 import type {
@@ -18,6 +17,7 @@ import { acceptedReviewFindings, evaluateCheckGate, evaluateDeliveryCheckGate, e
 import type { GateResult } from '../gates/types.js';
 import { resolveActivity } from '../runtime/next-context.js';
 import { LocalDeliveryRepository, LocalEventRepository } from '../storage/local-repositories.js';
+import { assertProjectPath } from '../storage/project-paths.js';
 import type { AuditFinding, AuditResult, VerifyMode } from './types.js';
 
 const deliveryStates = new Set<DeliveryState>(['REQUIREMENT', 'DESIGN', 'SPEC', 'EXECUTION', 'CHECK', 'DONE']);
@@ -27,7 +27,6 @@ const knownEventTypes = new Set([
   'execution.selected', 'design.decided', 'requirement.approved', 'design.approved', 'spec.approved',
   'spec.created', 'spec.reviewed', 'spec.transitioned', 'artifact.submitted', 'check.failed',
 ]);
-const execFileAsync = promisify(execFile);
 
 function finding(code: string, message: string, artifact: string, nextStep: string): AuditFinding {
   return { code, message, artifact, nextStep };
@@ -76,12 +75,17 @@ function eventFieldError(event: WorkflowEvent): string | undefined {
   return undefined;
 }
 
+const approvalArtifacts = ['requirement', 'design', 'spec'] as const;
+
 function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): AuditFinding[] {
   const findings: AuditFinding[] = [];
   const artifact = eventArtifact(delivery);
   let deliveryState: DeliveryState | undefined;
   let deliveryCreated = false;
-  let humanDesignDecision = false;
+  let designDecision: { required: boolean; reason: string } | undefined;
+  const latestApprovals = new Map<ApprovalArtifact, { hash: unknown; approvedBy: unknown }>();
+  let deliveryCheckSubmitted = false;
+  let completionCount = 0;
   let executionSelections = 0;
   const acceptedReviews = new Map<string, string>();
   const specHistory = new Map<SpecId, SpecState>();
@@ -156,6 +160,22 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
       }
       try {
         transitionDelivery(event.previousState, event.nextState);
+        if (event.previousState === 'REQUIREMENT') {
+          const required = delivery.type === 'APPLICATION_INIT' ? true : designDecision?.required;
+          const expected = required === undefined ? undefined : required ? 'DESIGN' : 'SPEC';
+          if (event.nextState !== expected) deliveryHistoryFinding('Requirement transition does not match the required Design path and recorded human decision.');
+        }
+        const prerequisite = event.previousState === 'REQUIREMENT' ? 'requirement'
+          : event.previousState === 'DESIGN' ? 'design' : event.previousState === 'SPEC' ? 'spec' : undefined;
+        if (prerequisite && !latestApprovals.has(prerequisite)) {
+          deliveryHistoryFinding(`Delivery moved past ${event.previousState} before its human approval was recorded.`);
+        }
+        if (event.nextState === 'CHECK' && (!specHistory.size || [...specHistory.values()].some((state) => state !== 'DONE'))) {
+          deliveryHistoryFinding('Delivery moved to CHECK before all registered Spec Packs completed.');
+        }
+        if (event.nextState === 'DONE' && !deliveryCheckSubmitted) {
+          deliveryHistoryFinding('Delivery moved to DONE before a Delivery Check submission was recorded.');
+        }
         deliveryState = event.nextState;
       } catch (error) {
         findings.push(finding(
@@ -182,14 +202,29 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
       continue;
     }
 
+    const approvedArtifact = approvalArtifacts.find((name) => event.type === `${name}.approved`);
+    if (approvedArtifact) {
+      if (!deliveryCreated || deliveryState === 'DONE') deliveryHistoryFinding('Approval event is outside an open Delivery.');
+      latestApprovals.set(approvedArtifact, { hash: event.metadata?.hash, approvedBy: event.metadata?.approvedBy });
+      continue;
+    }
+
     if (event.type === 'design.decided') {
-      const metadata = event.metadata;
-      if (typeof metadata?.approvedBy !== 'string' || !metadata.approvedBy.trim() || metadata.actorType !== 'human') {
-        findings.push(finding('EVENT_DESIGN_DECISION_INVALID', 'Design decision event must include a human actor and approver.', artifact, 'Record a human Design decision with approvedBy and actorType: human.'));
+      if (delivery.type !== 'FEATURE_CHANGE' || deliveryState !== 'REQUIREMENT') {
+        deliveryHistoryFinding('A Design decision is only valid during Requirement for a Feature Change.');
       } else {
-        humanDesignDecision = true;
+        designDecision = { required: event.metadata!.required as boolean, reason: event.metadata!.reason as string };
       }
       continue;
+    }
+
+    if (event.type === 'artifact.submitted' && event.metadata?.kind === 'check' && event.metadata.specId === undefined) {
+      if (deliveryState !== 'CHECK') deliveryHistoryFinding('Delivery Check was submitted outside the CHECK state.');
+      else deliveryCheckSubmitted = true;
+    }
+    if (event.type === 'delivery.completed') {
+      completionCount++;
+      if (deliveryState !== 'DONE' || completionCount !== 1) deliveryHistoryFinding('Delivery completion must follow its single transition to DONE.');
     }
 
     if (event.type === 'spec.created') {
@@ -265,9 +300,19 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
     ));
   }
 
-  if (delivery.type === 'FEATURE_CHANGE' && delivery.design && !humanDesignDecision) {
-    findings.push(finding('DESIGN_DECISION_EVENT_MISSING', 'Feature Change metadata contains a Design decision without a corresponding human event.', artifact, 'Record the decision through the human Design decision command.'));
+  if (delivery.type === 'FEATURE_CHANGE' && (
+    delivery.design?.required !== designDecision?.required || delivery.design?.reason !== designDecision?.reason
+  )) {
+    findings.push(finding('DESIGN_DECISION_EVENT_MISMATCH', 'Feature Change metadata differs from its recorded human Design decision.', artifact, 'Restore the recorded human Design decision without rewriting workflow history.'));
   }
+  for (const name of approvalArtifacts) {
+    const approval = delivery.approvals[name];
+    const logged = latestApprovals.get(name);
+    if (approval?.hash !== logged?.hash || approval?.approvedBy !== logged?.approvedBy) {
+      findings.push(finding('APPROVAL_EVENT_MISMATCH', `${name} approval differs from its latest matching event.`, artifact, 'Reconcile the approval with its human approval event.'));
+    }
+  }
+  if (delivery.state === 'DONE' && completionCount !== 1) deliveryHistoryFinding('A DONE Delivery requires exactly one completion event.');
 
   for (const spec of delivery.specs) {
     if (spec.reviewCheckHash !== acceptedReviews.get(spec.id)) findings.push(finding('SPEC_REVIEW_RECORD_STALE', `${spec.id} accepted review marker differs from its event history.`, artifact, 'Restore the accepted review metadata and history.'));
@@ -312,6 +357,23 @@ function auditMetadata(delivery: DeliveryMetadata): AuditFinding[] {
       findings.push(finding('DELIVERY_APPROVAL_ARTIFACT_MISMATCH', `Approval key ${artifactName} contains artifact ${approval.artifact}.`, artifact, `Move the approval to the ${approval.artifact} field or correct its artifact value.`));
     }
   }
+  const afterSpec = ['EXECUTION', 'CHECK', 'DONE'].includes(delivery.state);
+  if (afterSpec && delivery.specs.length === 0) {
+    findings.push(finding('SPEC_PACK_MISSING', 'An executing or completed Delivery must have at least one Spec Pack.', artifact, 'Restore the registered Spec Packs.'));
+  }
+  const requiredApprovals: ApprovalArtifact[] = [];
+  if (delivery.state !== 'REQUIREMENT') {
+    requiredApprovals.push('requirement');
+    if (delivery.type === 'FEATURE_CHANGE' && !delivery.design) {
+      findings.push(finding('DESIGN_DECISION_EVENT_MISSING', 'The Feature Change advanced without a Design decision.', artifact, 'Restore the human Design decision and its event.'));
+    }
+  }
+  if (['SPEC', 'EXECUTION', 'CHECK', 'DONE'].includes(delivery.state)
+    && (delivery.type === 'APPLICATION_INIT' || delivery.design?.required === true)) requiredApprovals.push('design');
+  if (afterSpec) requiredApprovals.push('spec');
+  for (const name of requiredApprovals) {
+    if (!delivery.approvals[name]) findings.push(finding('DELIVERY_APPROVAL_MISSING', `Delivery has no required ${name} approval.`, artifact, 'Restore the actual human approval and matching event.'));
+  }
   if (delivery.state === 'DONE' && delivery.specs.some((spec) => spec.state !== 'DONE')) {
     findings.push(finding('DELIVERY_DONE_WITH_INCOMPLETE_SPECS', 'Delivery is DONE while one or more Spec Packs are not DONE.', artifact, 'Complete all Spec Packs or restore the Delivery state.'));
   }
@@ -324,8 +386,9 @@ function auditMetadata(delivery: DeliveryMetadata): AuditFinding[] {
 async function auditSpecDirectories(root: string, delivery: DeliveryMetadata): Promise<AuditFinding[]> {
   const findings: AuditFinding[] = [];
   const directory = join(root, 'sdd', 'deliveries', delivery.id, 'specs');
-  let entries: Array<{ isDirectory(): boolean; name: string }>;
+  let entries: Array<{ isDirectory(): boolean; isSymbolicLink(): boolean; name: string }>;
   try {
+    await assertProjectPath(root, directory, 'directory');
     entries = await readdir(directory, { withFileTypes: true });
   } catch (error: unknown) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return findings;
@@ -333,8 +396,10 @@ async function auditSpecDirectories(root: string, delivery: DeliveryMetadata): P
     return findings;
   }
   const declared = new Set<string>(delivery.specs.map((spec) => spec.id));
-  for (const entry of entries.filter((candidate) => candidate.isDirectory())) {
-    if (!/^SP-[A-Za-z0-9][A-Za-z0-9_-]*$/.test(entry.name)) {
+  for (const entry of entries.filter((candidate) => candidate.isDirectory() || candidate.isSymbolicLink())) {
+    if (entry.isSymbolicLink()) {
+      findings.push(finding('SPEC_DIRECTORY_INVALID', `Spec directory ${entry.name} is a symbolic link.`, join('sdd', 'deliveries', delivery.id, 'specs', entry.name), 'Restore a real Spec Pack directory.'));
+    } else if (!/^SP-[A-Za-z0-9][A-Za-z0-9_-]*$/.test(entry.name)) {
       findings.push(finding('SPEC_DIRECTORY_INVALID', `Spec directory ${entry.name} has an invalid Spec Pack ID.`, join('sdd', 'deliveries', delivery.id, 'specs', entry.name), 'Rename or remove the invalid Spec Pack directory.'));
     } else if (!declared.has(entry.name)) {
       findings.push(finding('SPEC_DIRECTORY_UNREGISTERED', `Spec directory ${entry.name} is not declared in delivery.yaml.`, join('sdd', 'deliveries', delivery.id, 'specs', entry.name), 'Register the Spec Pack in delivery.yaml or remove the directory.'));
@@ -343,11 +408,37 @@ async function auditSpecDirectories(root: string, delivery: DeliveryMetadata): P
   return findings;
 }
 
-function conciseCommandOutput(error: unknown): string {
-  const output = typeof error === 'object' && error !== null
-    ? `${String((error as { stdout?: unknown }).stdout ?? '')}\n${String((error as { stderr?: unknown }).stderr ?? '')}`.trim()
-    : '';
-  return output.slice(0, 2000) || errorMessage(error);
+const checkTimeoutMs = 10 * 60 * 1000;
+
+function runCiCheck(root: string, commandParts: readonly [string, ...string[]]): Promise<void> {
+  const [command, ...args] = commandParts;
+  // The Windows shell receives only the fixed, validated preset tuple.
+  const windows = process.platform === 'win32';
+  const child = spawn(windows ? 'cmd.exe' : command, windows ? ['/d', '/s', '/c', commandParts.join(' ')] : args, {
+    cwd: root, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  return new Promise((resolve, reject) => {
+    let tail = '';
+    const record = (chunk: string) => { tail = (tail + chunk).slice(-2000); };
+    child.stdout?.setEncoding('utf8').on('data', record);
+    child.stderr?.setEncoding('utf8').on('data', record);
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      // Descendants can still hold inherited pipes. Do not wait for them to close.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      reject(new Error(`Exceeded the ${checkTimeoutMs / 60000}-minute check timeout.\n${tail.trim()}`));
+    }, checkTimeoutMs);
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`Exited with ${code ?? signal}.\n${tail.trim()}`));
+    });
+  });
 }
 
 async function runCiChecks(root: string, config: ProjectConfig): Promise<AuditFinding[]> {
@@ -366,17 +457,12 @@ async function runCiChecks(root: string, config: ProjectConfig): Promise<AuditFi
   for (const commandParts of [checks.test, checks.typecheck, checks.build]) {
     const [command, ...args] = commandParts;
     try {
-      if (process.platform === 'win32') {
-        // Commands come only from the fixed validated checks tuple, never arbitrary shell input.
-        await execFileAsync('cmd.exe', ['/d', '/s', '/c', commandParts.join(' ')], { cwd: root, shell: false });
-      } else {
-        await execFileAsync(command, args, { cwd: root, shell: false });
-      }
+      await runCiCheck(root, commandParts);
     } catch (error) {
       const rendered = [command, ...args].join(' ');
       findings.push(finding(
         'CI_CHECK_FAILED',
-        `CI check failed: ${rendered}\n${conciseCommandOutput(error)}`,
+        `CI check failed: ${rendered}\n${errorMessage(error)}`,
         manifestArtifact,
         `Fix ${rendered} and rerun Team SDD CI verification.`,
       ));
@@ -394,10 +480,10 @@ async function auditApproval(
   const approval = delivery.approvals[artifact];
   if (!approval) return undefined;
   try {
-    const currentHash = artifact === 'spec'
-      ? await artifacts.hashSpecSet(delivery)
-      : await artifacts.hash({ deliveryId: delivery.id, kind: artifact });
-    if (currentHash === approval.hash) return undefined;
+    const current = artifact === 'spec'
+      ? await artifacts.hasCurrentSpecSetHash(delivery, approval.hash)
+      : await artifacts.hasCurrentHash({ deliveryId: delivery.id, kind: artifact }, approval.hash);
+    if (current) return undefined;
     return finding(
       `${artifact.toUpperCase()}_APPROVAL_STALE`,
       `${artifact} approval does not match the current artifact hash.`,
@@ -450,7 +536,15 @@ export async function auditDelivery(input: {
   findings.push(...await auditSpecDirectories(input.root, input.delivery));
 
   try {
-    findings.push(...auditEvents(input.delivery, await events.read(input.delivery.id)));
+    const history = await events.read(input.delivery.id);
+    findings.push(...auditEvents(input.delivery, history));
+    if (input.delivery.state === 'DONE') {
+      const submitted = history.filter((event) => event.type === 'artifact.submitted' && event.metadata?.kind === 'check' && event.metadata.specId === undefined).at(-1);
+      const report = await artifacts.read({ deliveryId: input.delivery.id, kind: 'check' }).catch(() => undefined);
+      if (!report?.trim() || sha256(report) !== submitted?.metadata?.hash || !submitted) {
+        findings.push(finding('DELIVERY_CHECK_RECORD_STALE', 'The completed Delivery Check is missing or differs from its submission.', 'check.md', 'Restore the exact submitted Delivery Check.'));
+      }
+    }
   } catch (error) {
     findings.push(finding(
       'EVENT_LOG_INVALID',
@@ -468,6 +562,18 @@ export async function auditDelivery(input: {
   // CI's active Delivery Check Gate already checks these same accepted reports.
   if (input.mode !== 'ci' || input.delivery.state !== 'CHECK') {
     findings.push(...await acceptedReviewFindings({ delivery: input.delivery, artifacts }));
+  }
+
+  if (input.delivery.state === 'DONE') {
+    for (const gate of [await evaluateRequirementGate({ delivery: input.delivery, artifacts }), await evaluateDesignGate({ delivery: input.delivery, artifacts }), await evaluateSpecGate({ delivery: input.delivery, artifacts })]) {
+      if (!gate.ok) findings.push(...gate.findings);
+    }
+    for (const spec of input.delivery.specs) {
+      for (const kind of ['plan', 'check'] as const) {
+        const content = await artifacts.read({ deliveryId: input.delivery.id, specId: spec.id, kind }).catch(() => undefined);
+        if (!content?.trim()) findings.push(finding('COMPLETED_SPEC_ARTIFACT_MISSING', `Completed ${spec.id} has no readable ${kind}.md.`, `specs/${spec.id}/${kind}.md`, 'Restore the original completed artifact.'));
+      }
+    }
   }
 
   if (input.mode === 'ci') {

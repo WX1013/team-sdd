@@ -1,13 +1,14 @@
-const markerPattern = /^\s*-\s*编号\s*[:：]\s*(\S(?:.*?\S)?)\s*$/gm;
+import { visibleMarkdown } from '../markdown/structure.js';
+
+const markerPattern = /^[ \t]*-[ \t]+编号[ \t]*[:：][ \t]*(\S(?:[^\n]*?\S)?)[ \t]*$/gm;
 const legacyIdentifierPattern = /\b(?:REQ|BR)-\d+\b/g;
 
-function markerIds(markdown: string): string[] {
-  return [...new Set([...markdown.matchAll(markerPattern)].map((match) => match[1]!.trim()))];
-}
-
 function identifiers(markdown: string): string[] {
-  const marked = markerIds(markdown);
-  return marked.length > 0 ? marked : [...new Set(markdown.match(legacyIdentifierPattern) ?? [])];
+  const visible = visibleMarkdown(markdown);
+  return [...new Set([
+    ...[...visible.matchAll(markerPattern)].map((match) => match[1]!.trim()),
+    ...(visible.match(legacyIdentifierPattern) ?? []),
+  ])];
 }
 
 export function requirementIds(markdown: string): string[] {

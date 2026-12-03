@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Command, Option } from 'commander';
+import { Command, CommanderError, Option } from 'commander';
 import { checkPresetNames, detectCheckPreset, type CheckPreset, type ProjectConfig, type ProjectExecutionStrategy } from './config/project-config.js';
 import { DomainError } from './domain/errors.js';
 import { executionMethods, executionDelegations, type ExecutionMethod, type ExecutionDelegation, designImpacts, parseDeliveryId, type DeliveryMetadata } from './domain/types.js';
@@ -541,6 +541,8 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
       try {
         payload = JSON.parse(raw);
       } catch {
+        exitCode = 2;
+        stderr += '[GUARD_PAYLOAD_INVALID] Expected a valid JSON hook payload.\n';
         return;
       }
       const verdict = evaluateAgentHookPayload({ root, payload });
@@ -608,6 +610,7 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
   try {
     await program.parseAsync(args, { from: 'user' });
   } catch (error) {
+    if (error instanceof CommanderError && error.exitCode === 0) return { exitCode, stdout, stderr };
     exitCode = exitCode || 1;
     stderr += `${error instanceof Error ? error.message : String(error)}\n`;
   }

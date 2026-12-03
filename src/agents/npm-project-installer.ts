@@ -1,14 +1,24 @@
-import { execFile } from 'node:child_process';
+import type { spawn } from 'node:child_process';
 import { lstat, writeFile } from 'node:fs/promises';
-import { promisify } from 'node:util';
+import { createRequire } from 'node:module';
 import { DomainError } from '../domain/errors.js';
 
-const execFileAsync = promisify(execFile);
+const spawnPortable: typeof spawn = createRequire(import.meta.url)('cross-spawn');
 
 export type RunProcess = (file: string, args: readonly string[], options: { cwd: string }) => Promise<void>;
 
 export const runProcess: RunProcess = async (file, args, options) => {
-  await execFileAsync(file, [...args], options);
+  await new Promise<void>((resolve, reject) => {
+    // cross-spawn handles Windows npm/codex .cmd shims and their quoting; do not enable a general shell.
+    const child = spawnPortable(file, args, { ...options, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    let stderr = '';
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-4000); });
+    child.once('error', reject);
+    child.once('close', (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${file} exited with ${code ?? signal}${stderr.trim() ? `: ${stderr.trim()}` : ''}`));
+    });
+  });
 };
 
 async function ensurePackageManifest(root: string): Promise<void> {

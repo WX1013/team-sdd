@@ -157,4 +157,36 @@ describe('Agent Runtime', () => {
     expect(checkCtx.prompt).toContain('evidence:');
     expect(checkCtx.prompt).not.toContain('sdd submit DLV-001');
   });
+
+  it.each(['PLAN', 'CHECK'] as const)('allows MCP-only %s submission with file access', (activity) => {
+    const spec = { id: 'SP-001' as const, title: 'Records', state: 'READY' as const, dependencies: [], acceptanceCriteria: ['AC-001'] };
+    const context = buildAgentContext({
+      delivery: { id: 'DLV-001', title: 'Records', state: activity === 'PLAN' ? 'EXECUTION' : 'CHECK', specs: activity === 'PLAN' ? [spec] : [] },
+      activity, artifacts: [], blockers: [], method: 'native',
+      capabilities: { ...defaultCapabilities, mcp: true, shell: false },
+    });
+    expect(context.prompt).toContain('sdd_submit_artifact');
+    expect(context.blockers).not.toEqual(expect.arrayContaining([expect.objectContaining({ code: 'SKILL_RUNTIME_CAPABILITY_MISSING' })]));
+  });
+
+  it('uses one MCP submission route even when the host has Shell', () => {
+    const context = buildAgentContext({
+      delivery: { id: 'DLV-001', title: 'Records', state: 'CHECK' },
+      activity: 'CHECK', artifacts: [], blockers: [], method: 'native',
+      capabilities: { mcp: true, shell: true },
+    });
+    expect(context.prompt).toContain('sdd_submit_artifact');
+    expect(context.prompt).not.toContain('npx sdd submit');
+  });
+
+  it('does not treat undeclared subagents as unavailable for a recorded choice', () => {
+    const context = buildAgentContext({
+      delivery: { id: 'DLV-001', title: 'Records', state: 'EXECUTION', execution: { method: 'native', delegation: 'subagent', selectedBy: 'dev', selectedAt: new Date().toISOString() } },
+      activity: 'CODE', artifacts: [], blockers: [],
+    });
+    expect(context.reviewCapability).toBe('unknown');
+    expect(context.execution).toBe('subagent');
+    expect(context.prompt).toContain('Confirm this host can dispatch subagents');
+    expect(context.blockers).not.toContainEqual(expect.objectContaining({ code: 'EXECUTION_STRATEGY_UNAVAILABLE' }));
+  });
 });

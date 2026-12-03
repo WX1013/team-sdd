@@ -30,7 +30,7 @@ function nativeCheckInstructions(checks?: ProjectChecks): readonly string[] {
   return [
     `运行项目固定检查并记录真实结果：${formatProjectChecks(checks)}。`,
     `在 check.md 记录 ## Automated Verification 的 Tests/Build/Static Checks PASS、## Acceptance Criteria 的逐条 AC-<数字> PASS、## Code Review 的 Critical Issues: 0 与 Important Issues: 0、## Fresh Verification Evidence 的 Command/Occurred At/Result。`,
-    `在 ## ${independentReviewSection} 记录独立审查的 Reviewer、Reviewed Version、Scope、Dispatch、Result、Blocking Issues、Re-review；宿主没有派发统计时写 unknown。`,
+    `在 ## ${independentReviewSection} 记录独立审查的 Reviewer、Reviewed Version、Scope、Dispatch、Result、Blocking Issues、Re-review；Dispatch 必须是真实宿主记录引用，只有未知的派发次数可以写 unknown。`,
     '本方完成、接口契约兼容证据、真实联调分别记录；只有 Acceptance Criteria 明确包含真实联调时才必须等真实联调证据，Mock 通过不得冒充联调通过。',
   ];
 }

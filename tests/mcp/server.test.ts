@@ -46,6 +46,9 @@ describe('Team SDD stdio MCP server', () => {
       expect(byName.get('sdd_decide_design')?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
       expect(byName.get('sdd_submit_artifact')?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
 
+      const blocked = await client.callTool({ name: 'sdd_verify', arguments: { root, deliveryId: 'DLV-001' } });
+      expect(blocked.isError).toBe(true);
+      expect(blocked.content).toEqual([expect.objectContaining({ text: expect.stringContaining('"activity":"REQUIREMENT"') })]);
       const selected = await client.callTool({ name: 'sdd_select_execution', arguments: { root, deliveryId: 'DLV-001', method: 'native', delegation: 'inline', selectedBy: 'developer' } });
       expect(JSON.stringify(selected)).toContain('true');
       const result = await client.callTool({ name: 'sdd_status', arguments: { root, deliveryId: 'DLV-001' } });

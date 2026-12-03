@@ -3,7 +3,7 @@ import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { installCurrentPackage, type RunProcess } from '../../src/agents/npm-project-installer.js';
+import { installCurrentPackage, runProcess, type RunProcess } from '../../src/agents/npm-project-installer.js';
 
 const roots: string[] = [];
 
@@ -22,6 +22,23 @@ afterEach(async () => {
 });
 
 describe('project npm installation', () => {
+  it('runs a real child with the provided directory and keeps the failure tail', async () => {
+    const root = await createRoot();
+    await runProcess(process.execPath, ['-e', "require('node:fs').writeFileSync('ran', process.argv[1]);", 'argument with spaces'], { cwd: root });
+    await expect(readFile(join(root, 'ran'), 'utf8')).resolves.toBe('argument with spaces');
+    await expect(runProcess(process.execPath, ['-e', "process.stderr.write('x'.repeat(5000) + 'failure tail'); process.exitCode = 3;"], { cwd: root }))
+      .rejects.toThrow(/exited with 3: x+failure tail$/);
+  });
+
+  it.runIf(process.platform === 'win32')('launches Windows npm and Codex-shaped .cmd shims', async () => {
+    const root = await createRoot();
+    for (const command of ['fixture-npm', 'fixture-codex']) {
+      await writeFile(join(root, `${command}.cmd`), '@echo off\r\n>ran.txt echo %~1\r\n');
+      await runProcess(join(root, command), ['argument with spaces'], { cwd: root });
+      expect((await readFile(join(root, 'ran.txt'), 'utf8')).trim()).toBe('argument with spaces');
+    }
+  });
+
   it('preserves an existing Node project manifest while installing the exact package', async () => {
     const root = await createRoot();
     const calls: unknown[] = [];

@@ -27,6 +27,7 @@ describe('Agent runtime write guard', () => {
     expect(isGovernedStatePath(root, 'sdd/deliveries/DLV-001/delivery.yaml')).toMatchObject({ blocked: true });
     expect(isGovernedStatePath(root, join(root, 'sdd', 'deliveries', 'DLV-001', 'specs', '..', 'delivery.yaml'))).toMatchObject({ blocked: true });
     expect(isGovernedStatePath(root, 'sdd/deliveries/DLV-001/.execution-selection.lock')).toMatchObject({ blocked: true });
+    expect(isGovernedStatePath(root, 'sdd/deliveries/DLV-001/.workflow-mutation.lock')).toMatchObject({ blocked: true });
 
     expect(isGovernedStatePath(root, 'sdd/deliveries/DLV-001/requirement.md')).toMatchObject({ blocked: false });
     expect(isGovernedStatePath(root, 'sdd/deliveries/DLV-001/design.md')).toMatchObject({ blocked: false });
@@ -34,6 +35,20 @@ describe('Agent runtime write guard', () => {
     expect(isGovernedStatePath(root, 'sdd/deliveries/DLV-001/specs/SP-001/plan.md')).toMatchObject({ blocked: false });
     expect(isGovernedStatePath(root, 'sdd/deliveries/DLV-001/specs/SP-001/check.md')).toMatchObject({ blocked: false });
     expect(isGovernedStatePath(root, 'src/app.ts')).toMatchObject({ blocked: false });
+  });
+
+  it('recognizes governed paths in a nested project and a separate worktree', async () => {
+    const root = await createRoot();
+    const nested = join(root, 'apps', 'api');
+    const sibling = await createRoot();
+    for (const project of [nested, sibling]) {
+      await mkdir(join(project, '.sdd'), { recursive: true });
+      expect(isGovernedStatePath(root, join(project, 'sdd/deliveries/DLV-001/delivery.yaml')).blocked).toBe(true);
+      expect(isGovernedStatePath(root, join(project, 'sdd/deliveries/DLV-001/requirement.md')).blocked).toBe(false);
+    }
+    if (process.platform === 'darwin' || process.platform === 'win32') {
+      expect(isGovernedStatePath(root, join(root.toUpperCase(), '.SDD/config.yaml')).blocked).toBe(true);
+    }
   });
 
   it('evaluates Claude Code PreToolUse payloads for Write, Edit, and MultiEdit', async () => {
@@ -102,6 +117,6 @@ describe('Agent runtime write guard', () => {
     expect(isGovernedStatePath(nestedDir, '../../.sdd/config.yaml')).toMatchObject({ blocked: true });
     expect(isGovernedStatePath(nestedDir, join(repoRoot, 'sdd/deliveries/DLV-001/delivery.yaml'))).toMatchObject({ blocked: true });
     expect(isGovernedStatePath(nestedDir, join(repoRoot, 'sdd/deliveries/DLV-001/requirement.md'))).toMatchObject({ blocked: false });
-    expect(claudePreToolUseHookCommand).toContain('${CLAUDE_PROJECT_DIR:-.}');
+    expect(claudePreToolUseHookCommand).toContain('process.env.CLAUDE_PROJECT_DIR');
   });
 });

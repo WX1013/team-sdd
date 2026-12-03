@@ -1,11 +1,11 @@
 import { canCreateFileSymlinks } from '../helpers/file-symlinks.js';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
-import { inspectGitHook, installGitHook } from '../../src/integrations/git-hook.js';
+import { gitHookContract, inspectGitHook, installGitHook } from '../../src/integrations/git-hook.js';
 import { defaultProjectConfig, writeProjectConfig } from '../../src/config/project-config.js';
 import { createSddService } from '../../src/workflow/service.js';
 
@@ -148,4 +148,68 @@ describe('Git Hook installation', () => {
     await expect(execFileAsync('git', ['config', '--local', '--get', 'core.hooksPath'], { cwd: root }))
       .rejects.toMatchObject({ code: 1 });
   });
+
+  it('does not override an effective global hooksPath even when no hook file exists', async () => {
+    const root = await createRoot();
+    const config = join(await createRoot(), 'gitconfig');
+    const oldConfig = process.env.GIT_CONFIG_GLOBAL;
+    await initGitRepository(root);
+    await execFileAsync('git', ['config', '--file', config, 'core.hooksPath', 'external-hooks'], { cwd: root });
+    process.env.GIT_CONFIG_GLOBAL = config;
+    try {
+      await expect(installGitHook(root)).rejects.toMatchObject({ code: 'GIT_HOOK_CONFLICT' });
+      await expect(inspectGitHook(root)).resolves.toMatchObject({ findings: expect.arrayContaining([
+        expect.objectContaining({ code: 'GIT_HOOK_CONFLICT' }),
+      ]) });
+      await expect(stat(join(root, '.githooks'))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      if (oldConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = oldConfig;
+    }
+  });
+
+  it('preserves the common pre-commit hook resolved from a real linked worktree', async () => {
+    const root = await createRoot();
+    const linked = join(await createRoot(), 'linked');
+    await initGitRepository(root);
+    await execFileAsync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture'], { cwd: root });
+    await execFileAsync('git', ['worktree', 'add', '--detach', linked], { cwd: root });
+    const commonHook = join(root, '.git/hooks/pre-commit');
+    await writeFile(commonHook, '# fixture hook');
+    await expect(installGitHook(linked)).rejects.toMatchObject({ code: 'GIT_HOOK_CONFLICT' });
+    await expect(readFile(commonHook, 'utf8')).resolves.toBe('# fixture hook');
+    await rm(commonHook);
+    await installGitHook(linked);
+    await expect(inspectGitHook(linked)).resolves.toMatchObject({ ok: true });
+    await expect(inspectGitHook(root)).resolves.toMatchObject({ findings: [expect.objectContaining({ code: 'GIT_HOOK_MISSING' })] });
+  });
+
+  it('preserves the effective default Hook of a Git submodule', async () => {
+    const root = await createRoot();
+    const source = await createRoot();
+    await initGitRepository(root);
+    await initGitRepository(source);
+    await execFileAsync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture'], { cwd: source });
+    await execFileAsync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', source, 'child'], { cwd: root });
+    const child = join(root, 'child');
+    const effectiveHook = join(root, '.git/modules/child/hooks/pre-commit');
+    await writeFile(effectiveHook, '# submodule fixture');
+    await expect(installGitHook(child)).rejects.toMatchObject({ code: 'GIT_HOOK_CONFLICT' });
+    await expect(readFile(effectiveHook, 'utf8')).resolves.toBe('# submodule fixture');
+  });
+
+  it('repairs owned CRLF without replacing valid POSIX permissions', async () => {
+    const root = await createRoot();
+    await initGitRepository(root);
+    await installGitHook(root);
+    const hook = join(root, '.githooks/pre-commit');
+    if (process.platform !== 'win32') await chmod(hook, 0o775);
+    await expect(inspectGitHook(root)).resolves.toMatchObject({ ok: true });
+    await writeFile(hook, gitHookContract.replaceAll('\n', '\r\n'));
+    await expect(inspectGitHook(root)).resolves.toMatchObject({ findings: [expect.objectContaining({ code: 'GIT_HOOK_INVALID' })] });
+    await installGitHook(root);
+    await expect(readFile(hook, 'utf8')).resolves.toBe(gitHookContract);
+    if (process.platform !== 'win32') expect((await stat(hook)).mode & 0o777).toBe(0o775);
+  });
+
 });

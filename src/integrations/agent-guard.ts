@@ -2,7 +2,9 @@ import { existsSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 
 export const claudePreToolUseMatcher = 'Edit|Write|MultiEdit|NotebookEdit';
-export const claudePreToolUseHookCommand = 'node "${CLAUDE_PROJECT_DIR:-.}/node_modules/@zbp/sdd/dist/cli.js" guard-hook';
+export const legacyClaudePreToolUseHookCommand = 'node "${CLAUDE_PROJECT_DIR:-.}/node_modules/@zbp/sdd/dist/cli.js" guard-hook';
+// Resolve the host-provided project path in Node, not via POSIX-only shell expansion.
+export const claudePreToolUseHookCommand = `node -e "const p=require('node:path'),u=require('node:url');const env=process.env.CLAUDE_PROJECT_DIR;const root=env&&p.isAbsolute(env)?env:process.cwd();const cli=p.resolve(root,'node_modules/@zbp/sdd/dist/cli.js');import(u.pathToFileURL(cli).href).then(async m=>{const r=await m.runCli(['guard-hook'],root);process.stdout.write(r.stdout);process.stderr.write(r.stderr);process.exitCode=r.exitCode})"`;
 
 export type GovernedPathCheck = {
   blocked: boolean;
@@ -30,7 +32,7 @@ function resolveRealAncestor(target: string): string {
   let current = absolute;
   while (true) {
     try {
-      const resolved = realpathSync(current);
+      const resolved = realpathSync.native(current);
       return trailing.length === 0 ? resolved : resolve(resolved, ...trailing.reverse());
     } catch {
       const parent = dirname(current);
@@ -41,24 +43,13 @@ function resolveRealAncestor(target: string): string {
   }
 }
 
-function resolveForComparison(root: string, targetPath: string): { normalizedRoot: string; normalizedTarget: string } {
-  const normalizedRoot = resolveRealAncestor(root);
-  const rawTarget = isAbsolute(targetPath) ? resolve(targetPath) : resolve(normalizedRoot, targetPath);
-  return {
-    normalizedRoot,
-    normalizedTarget: resolveRealAncestor(rawTarget),
-  };
-}
-
-function findSddProjectRoot(startDir: string): string | undefined {
+function findSddProjectRoot(startDir: string, allowGitRoot = true): string | undefined {
   let current = resolveRealAncestor(startDir);
   while (true) {
     if (existsSync(resolve(current, '.sdd')) || existsSync(resolve(current, 'sdd', 'deliveries'))) {
       return current;
     }
-    if (existsSync(resolve(current, '.git'))) {
-      return current;
-    }
+    if (existsSync(resolve(current, '.git'))) return allowGitRoot ? current : undefined;
     const parent = dirname(current);
     if (parent === current) return undefined;
     current = parent;
@@ -66,7 +57,11 @@ function findSddProjectRoot(startDir: string): string | undefined {
 }
 
 function checkRelativeGovernedPath(normalizedRoot: string, normalizedTarget: string): GovernedPathCheck {
-  const rel = normalizeSeparators(relative(normalizedRoot, normalizedTarget));
+  const foldCase = process.platform === 'win32' || process.platform === 'darwin';
+  const rel = normalizeSeparators(relative(
+    foldCase ? normalizedRoot.toLowerCase() : normalizedRoot,
+    foldCase ? normalizedTarget.toLowerCase() : normalizedTarget,
+  ));
   if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) {
     return { blocked: false };
   }
@@ -87,11 +82,11 @@ function checkRelativeGovernedPath(normalizedRoot: string, normalizedTarget: str
     };
   }
 
-  if (/^sdd\/deliveries\/[^/]+\/\.execution-selection\.lock(?:\/.*)?$/i.test(rel)) {
+  if (/^sdd\/deliveries\/[^/]+\/\.(?:execution-selection|workflow-mutation)\.lock(?:\/.*)?$/i.test(rel)) {
     return {
       blocked: true,
       relativePath: rel,
-      reason: 'Execution selection lock files are managed exclusively by Team SDD Core.',
+      reason: 'Workflow mutation lock files are managed exclusively by Team SDD Core.',
     };
   }
 
@@ -100,16 +95,21 @@ function checkRelativeGovernedPath(normalizedRoot: string, normalizedTarget: str
 
 export function isGovernedStatePath(root: string, targetPath: string): GovernedPathCheck {
   if (!targetPath.trim()) return { blocked: false };
-  const { normalizedRoot, normalizedTarget } = resolveForComparison(root, targetPath);
-  const direct = checkRelativeGovernedPath(normalizedRoot, normalizedTarget);
+  const normalizedRoot = resolveRealAncestor(root);
+  const rawTarget = isAbsolute(targetPath) ? resolve(targetPath) : resolve(normalizedRoot, targetPath);
+  const resolvedTarget = resolveRealAncestor(rawTarget);
+  const direct = checkRelativeGovernedPath(normalizedRoot, resolvedTarget);
   if (direct.blocked) return direct;
 
-  const projectRoot = findSddProjectRoot(normalizedRoot);
-  if (projectRoot && projectRoot !== normalizedRoot) {
-    const fromProjectRoot = checkRelativeGovernedPath(projectRoot, normalizedTarget);
-    if (fromProjectRoot.blocked) return fromProjectRoot;
+  const cwdProject = findSddProjectRoot(normalizedRoot);
+  for (const target of new Set([rawTarget, resolvedTarget])) {
+    const targetProject = findSddProjectRoot(dirname(target), false);
+    for (const project of [resolve(root), normalizedRoot, cwdProject, targetProject]) {
+      if (!project) continue;
+      const fromProject = checkRelativeGovernedPath(project, target);
+      if (fromProject.blocked) return fromProject;
+    }
   }
-
   return direct;
 }
 
