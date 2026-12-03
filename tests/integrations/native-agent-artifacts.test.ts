@@ -52,8 +52,15 @@ describe('Team SDD project Agent templates', () => {
         for (const required of ['Read', 'Write', 'Bash', 'sdd_next', 'sdd_submit_artifact', 'sdd_select_execution']) {
           expect(tools).toContain(required);
         }
+      } else if (action === 'approve') {
+        const tools = command.split('\n').find((line) => line.startsWith('allowed-tools:')) ?? '';
+        for (const required of ['Read', 'Bash(npx sdd *)', 'sdd_inspect', 'sdd_decide_design', 'sdd_submit_artifact']) {
+          expect(tools).toContain(required);
+        }
       } else {
-        expect(command).not.toContain('Bash');
+        const tools = command.split('\n').find((line) => line.startsWith('allowed-tools:')) ?? '';
+        expect(tools).toContain('Bash(npx sdd *)');
+        expect(tools.split(',').map((entry) => entry.trim())).not.toContain('Bash');
       }
     },
   );
@@ -89,6 +96,16 @@ describe('Team SDD project Agent templates', () => {
     expect(command).toContain('$1');
     expect(command).toContain('$2');
     expect(command).toContain('$3');
+  });
+
+  it.each([
+    claudeCommand('approve'),
+    codeBuddyCommand('approve'),
+    'templates/codex/plugins/team-sdd/skills/sdd-approve/SKILL.md',
+  ])('%s requires explicit approval inputs in the current conversation', async (path) => {
+    await expect(readFile(path, 'utf8')).resolves.toContain(
+      '只有用户在本次对话中明确授权并给出审批人和工件时，才可调用 `sdd_approve` 或 `npx sdd approve`。',
+    );
   });
 
   it('documents distinct sources for host templates and shared Skills', async () => {

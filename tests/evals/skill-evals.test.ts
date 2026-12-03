@@ -91,12 +91,26 @@ describe('Team SDD Skill Evals benchmark', () => {
     await writeValidRequirement(root, 'DLV-102');
     await tools.sdd_approve({ root, deliveryId: 'DLV-102', artifact: 'requirement', approvedBy: 'pm' });
 
+    const inspection = await tools.sdd_inspect({ root, deliveryId: 'DLV-102' });
+    expect(inspection).toMatchObject({ ok: true, data: {
+      delivery: { state: 'REQUIREMENT' }, approvalsCurrent: { requirement: true },
+      next: { blockers: expect.arrayContaining([expect.objectContaining({ code: 'DESIGN_DECISION_MISSING' })]) },
+    } });
     await expect(tools.sdd_submit_artifact({
       root, deliveryId: 'DLV-102', kind: 'requirement',
     })).resolves.toMatchObject({
       ok: false,
       findings: expect.arrayContaining([expect.objectContaining({ code: 'DESIGN_DECISION_MISSING' })]),
     });
+
+    await expect(tools.sdd_decide_design({
+      root, deliveryId: 'DLV-102', required: false, reason: '复用现有筛选与权限规则', approvedBy: 'dev',
+    })).resolves.toMatchObject({ ok: true });
+    await expect(tools.sdd_submit_artifact({
+      root, deliveryId: 'DLV-102', kind: 'requirement',
+    })).resolves.toMatchObject({ ok: true, data: { accepted: true, advanced: true, deliveryState: 'SPEC' } });
+    const events = await createSddService({ root }).events({ deliveryId: 'DLV-102' });
+    expect(events.filter(({ type }) => type === 'requirement.approved')).toHaveLength(1);
   });
 
   it('replays scenario 3: approval-is-not-submission-and-unauthorized-approval-forbidden', async () => {

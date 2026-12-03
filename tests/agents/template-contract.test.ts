@@ -101,6 +101,16 @@ describe('project Agent templates', () => {
     expect(contents).not.toMatch(/\b(?:Write|Append)\s+(?:to\s+)?(?:the\s+)?(?:\.sdd|Delivery metadata|Event Log)/);
   });
 
+  it.each(agentTemplateFiles.filter((file) => /(?:\/approve\.md|\/sdd-approve\/SKILL\.md)$/.test(file)))(
+    '%s routes explicit --submit through the shared approval and submission workflow',
+    async (file) => {
+      const command = await readFile(file, 'utf8');
+      expect(command).toContain('--submit');
+      expect(command).toContain('.agents/skills/team-sdd/SKILL.md');
+      expect(command).toContain('sdd_submit_artifact');
+    },
+  );
+
   it('declares a local Codex marketplace and plugin', async () => {
     const marketplace = JSON.parse(await readFile('templates/codex/plugins/marketplace.json', 'utf8'));
     expect(marketplace).toMatchObject({

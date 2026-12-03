@@ -22,19 +22,25 @@ npx @zbp/sdd init --install
 
 没有 `package.json` 时，会自动创建最小私有清单。命令会初始化 Core、安装本地 CLI，并把共享指引放到 `.agents/skills/`。入口是 `.agents/skills/team-sdd/SKILL.md`；默认同时包含需求、设计、Spec 拆分，以及一站式和消息引擎接入资料。不需要正元平台接入 Skill 时，可传 `--skills core`（或按需指定 `--skills zbp-aio-integration` / `zbp-message-integration`）。安装不会自动配置 MCP 或宿主插件，也不代表当前 Agent 已加载 Skill。
 
-打开项目后可以对 Agent 说：**“读取 `.agents/skills/team-sdd/SKILL.md`，按 Team SDD 为这份需求开始交付。”** 已有交付就说“继续 `DLV-001`，告诉我当前阶段、阻塞原因和可打开的产物”。不自动识别 `.agents/skills/` 的宿主，只要能读取该路径、访问项目并运行命令，也可以手动加载。更换 Agent 时使用同一个项目和 Delivery ID，无需重复建单或审批。
+首次初始化会在安装依赖前检查项目根目录的清单。只匹配一种预设时自动使用，并在终端显示结果。找不到清单时沿用 `node` 默认值。匹配到多种预设时，会列出候选项，请用 `--checks-preset` 指定，示例如下。已有 `.sdd/config.yaml` 时，重复初始化会沿用其中的配置。
+
+```bash
+npx @zbp/sdd init --install --checks-preset maven
+```
+
+安装完成后，把终端末尾「开始使用 Team SDD」下的提示词粘贴到 Agent 聊天中，并附上需求或已有的 Delivery ID。提示词会让 Agent 读取 `.agents/skills/team-sdd/SKILL.md`、检查已有交付，并说明当前宿主能否派发独立审查子智能体。不自动识别 `.agents/skills/` 的宿主也可以按路径手动加载。更换 Agent 时使用同一个项目和 Delivery ID，无需重复建单或审批。
 
 不使用 Agent 时也能在终端查看状态和下一步：
 
 ```bash
-npx sdd next DLV-001
+npx sdd next
 ```
 
 默认推荐 `native`，不需要 Superpowers；仍须由开发者确认执行方式。独立审查门禁不变：当前宿主不支持独立审查时，可以先完成允许的步骤，再换到支持该能力的宿主继续同一交付。
 
 ### 可选：配置宿主原生命令与 MCP
 
-首次安装也可直接选择以下宿主，结果会同时包含共享 Skill。已经通用安装的项目，改用 `npx sdd agents sync --agents <宿主>`；Codex 按需加 `--register-codex`。配置完成后重新打开项目，实际运行状态命令以确认宿主已加载。
+首次安装也可直接选择以下宿主，结果会同时包含共享 Skill。已经通用安装的项目，改用 `npx sdd agents sync --agents <宿主>`。Codex 按需加 `--register-codex`。配置完成后，在对应宿主中重新打开项目，按下方方式检查入口。只配置 Codex 文件、当次未注册时，可先使用共享 Skill 启动交付。
 
 ### Claude Code
 
@@ -42,7 +48,7 @@ npx sdd next DLV-001
 npx @zbp/sdd init --agents claude --install
 ```
 
-重新打开项目后即可使用 `/sdd:new`、`/sdd:next` 等命令。安装器还会将运行时写保护 `PreToolUse` Hook 无损合并到 `.claude/settings.json`，实时拦截直接编辑 `.sdd/` 与 `delivery.yaml`。
+重新打开项目后，运行 `/sdd:doctor` 检查命令是否可用。安装器还会将运行时写保护 `PreToolUse` Hook 无损合并到 `.claude/settings.json`，实时拦截直接编辑 `.sdd/` 与 `delivery.yaml`。
 
 ### CodeBuddy
 
@@ -50,7 +56,7 @@ npx @zbp/sdd init --agents claude --install
 npx @zbp/sdd init --agents codebuddy --install
 ```
 
-重新打开项目后即可使用 `/sdd:new`、`/sdd:next` 等命令。
+重新打开项目后，运行 `/sdd:doctor` 检查命令是否可用。
 
 ### Codex
 
@@ -58,7 +64,7 @@ npx @zbp/sdd init --agents codebuddy --install
 npx @zbp/sdd init --agents codex --install --register-codex
 ```
 
-重新打开项目后即可使用 `/sdd-new`、`/sdd-next` 等命令。Codex 使用连字符形式。
+重新打开项目后，运行 `/sdd-doctor` 检查命令是否可用。Codex 使用连字符形式。
 
 ### Cursor
 
@@ -66,7 +72,7 @@ npx @zbp/sdd init --agents codex --install --register-codex
 npx @zbp/sdd init --agents cursor --install
 ```
 
-安装器会写入 `.cursor/rules/team-sdd.mdc` 并将 `team-sdd` 无损合并到 `.cursor/mcp.json`。
+安装器会写入 `.cursor/rules/team-sdd.mdc` 并将 `team-sdd` 无损合并到 `.cursor/mcp.json`。重新打开项目后，可以在聊天中发送「请通过 Team SDD MCP 调用 `sdd_doctor` 检查当前项目」。
 
 ### 更新 Team SDD
 
@@ -90,23 +96,25 @@ npx sdd agents sync
 
 ### 1. 用自然语言创建交付
 
-下面以改造已有会员列表为例。把示例需求换成你的业务描述或 PRD 路径，Delivery 编号也可以换成你自己的：
+下面以改造已有会员列表为例。把示例需求换成你的业务描述或 PRD 路径，Team SDD 会为新交付分配编号。
 
-> 请读取 `.agents/skills/team-sdd/SKILL.md`。为现有会员列表新增 CSV 导出，创建交付 `DLV-001`。只导出当前筛选条件下用户有权限查看的会员，包含姓名和状态两列。先写需求草案；有影响范围或验收的问题就先问我。告诉我当前阶段和需求文件的项目相对路径，先不要审批或提交推进。
+> 请读取 `.agents/skills/team-sdd/SKILL.md`。为现有会员列表新增 CSV 导出，创建一个交付。只导出当前筛选条件下用户有权限查看的会员，包含姓名和状态两列。先写需求草案；有影响范围或验收的问题就先问我。告诉我 Delivery ID、当前阶段和需求文件的项目相对路径，先不要审批或提交推进。
 
-Agent 会创建 `DLV-001`，并在需求阶段编写 `requirement.md`。如果导出范围、空结果行为或字段权限还不明确，先在聊天里回答，再看更新后的草案。回复里应能看到可复制的产物路径，例如 `sdd/deliveries/DLV-001/requirement.md`；链接点不了，也可以从项目根目录按路径打开。
+Agent 会创建交付，并在需求阶段编写 `requirement.md`。如果导出范围、空结果行为或字段权限还不明确，先在聊天里回答，再看更新后的草案。假设这次分配到 `DLV-001`，回复里应能看到可复制的产物路径 `sdd/deliveries/DLV-001/requirement.md`。后续示例请使用实际编号。
 
-### 2. 审批当前版本，再继续
+### 2. 审批当前版本并推进
 
 由有权限的需求负责人查看定稿后，在聊天中明确授权，例如：
 
-> 我已核对 `DLV-001` 的当前需求版本，同意批准；请以「你的实际姓名」记录审批。如果还缺人工决定，请告诉我需要谁确认什么。
+> 我已核对 `DLV-001` 的当前需求版本，请以「你的实际姓名」批准需求并提交推进。
 
-这是已有项目的功能变更，还需要有权作决定的人明确**是否需要技术设计**并给出理由。若该负责人确实判断不需要设计，可以这样说：
+前置条件齐备时，Agent 会在同一轮记录审批、提交并汇报实际阶段。只想记录审批时，说「请以『你的实际姓名』批准 `DLV-001` 的当前需求版本」即可。
+
+已有项目的功能变更还需要有权作决定的人明确**是否需要技术设计**并给出理由。如果这项决定尚未记录，Agent 会保留有效的需求审批，提示负责人补齐决定。若负责人确实判断不需要设计，可以这样说：
 
 > 我确认 `DLV-001` 不需要单独做技术设计，因为只复用现有列表的筛选和权限规则，不改变接口契约或数据模型。请以「你的实际姓名」记录这个决定，并在确认需求审批仍有效后提交需求。
 
-**审批不等于提交，查看草案也不等于审批。** 以上理由只是示例，按实际情况判断；如果是新应用，技术设计不能跳过。
+以上理由只是示例，按实际情况判断。新应用必须进行技术设计。
 
 ### 3. 继续同一个 Delivery
 
@@ -143,19 +151,23 @@ Requirement → Technical Design（按类型/人工决定） → Spec Pack → P
 
 | 动作 | Claude Code / CodeBuddy | Codex | 用途 |
 |---|---|---|---|
-| 创建 | `/sdd:new <id> "<标题>" <类型>` | `/sdd-new <id> "<标题>" <类型>` | 创建 Delivery。类型为 `APPLICATION_INIT` 或 `FEATURE_CHANGE`。 |
-| 下一步 | `/sdd:next <id>` | `/sdd-next <id>` | 获取当前唯一允许的工作与阻塞项。 |
-| 状态 | `/sdd:status <id>` | `/sdd-status <id>` | 查看 Workflow、Spec Packs、Current 与 Next。 |
-| 审批 | `/sdd:approve <id> <artifact> "<审批人>"` | `/sdd-approve <id> <artifact> "<审批人>"` | 审批 `requirement`、`design` 或 `spec`。 |
+| 创建 | `/sdd:new [id] "<标题>" <类型>` | `/sdd-new [id] "<标题>" <类型>` | 创建 Delivery。类型为 `APPLICATION_INIT` 或 `FEATURE_CHANGE`。 |
+| 下一步 | `/sdd:next [id]` | `/sdd-next [id]` | 获取当前允许的工作与阻塞项。 |
+| 状态 | `/sdd:status [id]` | `/sdd-status [id]` | 查看 Workflow、Spec Packs、Current 与 Next。 |
+| 审批 | `/sdd:approve <id> <artifact> "<审批人>" [--submit]` | `/sdd-approve <id> <artifact> "<审批人>" [--submit]` | 审批 `requirement`、`design` 或 `spec`。附上 `--submit` 时，前置条件齐备后同轮提交推进。 |
 | 诊断 | `/sdd:doctor` | `/sdd-doctor` | 检查项目、Agent 配置与 Git Hook。 |
+
+创建时省略 ID 会生成 `DLV-001` 形式的编号，按现有数字编号和事件记录递增。`status`、`next` 和 `agent context` 仅在恰有一个未完成 Delivery 时可以省略 ID。多个交付未完成时会提示候选 ID，可用 `sdd list` 查看详情。也可以始终显式指定 ID，包括查询已完成的交付。
+
+`--submit` 用于上表的 Agent 审批快捷命令。在终端操作时，先运行 `npx sdd approve` 记录审批，前置条件齐备后再运行 `npx sdd submit` 推进。
 
 没有 Agent、在脚本中或需要排障时使用 CLI：
 
 ```bash
 npx sdd list
-npx sdd new DLV-001 --title "会员中心 V1" --type APPLICATION_INIT
-npx sdd status DLV-001
-npx sdd next DLV-001
+npx sdd new --title "会员中心 V1" --type APPLICATION_INIT
+npx sdd status
+npx sdd next
 npx sdd inspect DLV-001
 npx sdd events DLV-001
 npx sdd template plan DLV-001 --spec SP-001
@@ -234,7 +246,7 @@ Delivery Check 的正式结果写在对应章节，例如 `Integration: PASS`、
 
 `logical_skills` 仍只允许指定 Provider/Skill 组合内的子集，implementation 另允许 PRD 已定义的 executing-plans。移除某个 Superpowers 审查 Skill 不会移除固定的独立审查要求。
 
-`checks` 支持受控的多语言预设白名单，禁止开放任意 Shell 命令：默认 `node`（`npm test`、`npm run typecheck`、`npm run build`），也支持通过 `npx sdd config set checks.preset <node|maven|gradle|go|python|dotnet>` 切换为 Maven、Gradle、Go、Python 或 .NET 固定检查预设；`doctor` 与 CI 会自动校验对应语言的项目清单。
+`checks` 只接受白名单中的固定命令。首次初始化支持自动探测或 `--checks-preset`，已有配置可通过 `npx sdd config set checks.preset <node|maven|gradle|go|python|dotnet>` 修改。`doctor` 检查项目清单和 Gradle Wrapper 等前置条件，CI 按已配置的预设执行固定检查。
 
 ### 团队诊断、Git Hook 与 CI
 

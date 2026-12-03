@@ -83,7 +83,7 @@ exit 2
   it('initializes configuration outside Git without attempting Hook installation', async () => {
     const root = await createRoot();
 
-    await expect(createSddService({ root }).init()).resolves.toEqual({ ok: true });
+    await expect(createSddService({ root }).init()).resolves.toMatchObject({ ok: true });
 
     await expect(readFile(join(root, '.sdd/config.yaml'), 'utf8')).resolves.toContain('delegation: auto');
     await expect(access(join(root, '.githooks/pre-commit'))).rejects.toMatchObject({ code: 'ENOENT' });
@@ -106,7 +106,7 @@ exit 128
     vi.stubEnv('PATH', `${tools}${delimiter}${process.env.PATH ?? ''}`);
     vi.stubEnv('LC_ALL', 'zh_CN.UTF-8');
 
-    await expect(createSddService({ root }).init()).resolves.toEqual({ ok: true });
+    await expect(createSddService({ root }).init()).resolves.toMatchObject({ ok: true });
     expect(process.env.LC_ALL).toBe('zh_CN.UTF-8');
     const config = await readFile(join(root, '.sdd/config.yaml'), 'utf8');
     expect(config).toContain('method: native');

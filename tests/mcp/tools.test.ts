@@ -19,6 +19,17 @@ afterEach(async () => {
 });
 
 describe('Team SDD MCP Tool adapters', () => {
+  it('uses the same optional Delivery lookup for status, next and context', async () => {
+    const root = await createRoot();
+    const tools = createToolHandlers();
+    await expect(tools.sdd_next({ root })).resolves.toMatchObject({ ok: false, error: { code: 'NO_ACTIVE_DELIVERY' } });
+    await expect(tools.sdd_new({ root, title: 'Records', type: 'APPLICATION_INIT' })).resolves.toMatchObject({ ok: true, data: { deliveryId: 'DLV-001' } });
+    await expect(tools.sdd_status({ root })).resolves.toMatchObject({ ok: true, data: { delivery: { id: 'DLV-001' } } });
+    await expect(tools.sdd_next({ root })).resolves.toMatchObject({ ok: true, data: { deliveryId: 'DLV-001' } });
+    await expect(tools.sdd_get_context({ root })).resolves.toMatchObject({ ok: true, data: { deliveryId: 'DLV-001' } });
+    await expect(tools.sdd_approve({ root, artifact: 'requirement', approvedBy: 'Reviewer' })).resolves.toMatchObject({ ok: false, error: { code: 'INVALID_TOOL_INPUT' } });
+  });
+
   it('returns a successful status envelope from an explicit repository root', async () => {
     const root = await createRoot();
     const service = createSddService({ root });

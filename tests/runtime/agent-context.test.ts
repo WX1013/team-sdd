@@ -44,6 +44,7 @@ describe('Agent Runtime', () => {
     expect(context.prompt).toContain('## Artifact Template');
     expect(context.prompt).toContain('## 需求理解');
     expect(context.prompt).toContain('sdd submit DLV-001 requirement');
+    expect(context.prompt).toContain('After writing an Artifact, submit only when authorized by the user');
   });
 
   it('does not add a template for implementation planning', () => {

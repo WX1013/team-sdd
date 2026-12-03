@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
-import { describe, expect, it } from 'vitest';
-import { createMcpServer, parseDeliveryId } from '../src/index.js';
-import type { ExecutionStrategy, ProjectExecutionStrategy } from '../src/index.js';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import { createMcpServer, createSddService, detectProjectCheckPresets, parseDeliveryId } from '../src/index.js';
+import type { CreateDeliveryInput, CreateDeliveryResult, ExecutionStrategy, InitInput, InitializedChecks, InitResult, ProjectExecutionStrategy } from '../src/index.js';
 
 type Equal<Left, Right> = (<Value>() => Value extends Left ? 1 : 2) extends
   (<Value>() => Value extends Right ? 1 : 2) ? true : false;
@@ -23,6 +23,14 @@ describe('Delivery ID parsing', () => {
 
   it('exports the MCP server factory', () => {
     expect(createMcpServer).toBeTypeOf('function');
+  });
+
+  it('exports the preset detector and service initialization and creation contracts', async () => {
+    await expect(detectProjectCheckPresets('.')).resolves.toContain('node');
+    type Service = ReturnType<typeof createSddService>;
+    expectTypeOf<Service['init']>().toEqualTypeOf<(input?: InitInput) => Promise<InitResult>>();
+    expectTypeOf<InitResult['checks']>().toEqualTypeOf<InitializedChecks>();
+    expectTypeOf<Service['createDelivery']>().toEqualTypeOf<(input: CreateDeliveryInput) => Promise<CreateDeliveryResult>>();
   });
 
   it('keeps runtime and project execution strategies as distinct public types', () => {

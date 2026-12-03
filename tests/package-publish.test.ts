@@ -77,7 +77,8 @@ describe('Nexus publish package', () => {
     const onboarding = readme.split('## 2. 完成第一个 Delivery')[1]?.split('## 3. Team SDD 工作流、治理与自定义')[0];
     expect(onboarding).toContain('用自然语言创建交付');
     expect(onboarding).toContain('请读取 `.agents/skills/team-sdd/SKILL.md`');
-    expect(onboarding).toContain('审批当前版本，再继续');
+    expect(onboarding).toContain('批准需求并提交推进');
+    expect(onboarding).toContain('只想记录审批时');
     expect(onboarding).toContain('请继续已有交付 `DLV-001`');
     expect(onboarding).toContain('`sdd/deliveries/DLV-001/requirement.md`');
     expect(onboarding).not.toMatch(/^\/sdd[:-]/m);
@@ -92,7 +93,8 @@ describe('Nexus publish package', () => {
     expect(readme).toContain('npx @zbp/sdd init --agents codebuddy --install');
     expect(readme).toContain('npx @zbp/sdd init --agents codex --install --register-codex');
     expect(readme).toContain('Requirement → Technical Design（按类型/人工决定） → Spec Pack → Plan → Code → Check → Done');
-    expect(readme.indexOf('sdd new DLV-001')).toBeLessThan(readme.indexOf('sdd status DLV-001'));
+    const cliExamples = readme.slice(readme.indexOf('## 3. Team SDD 工作流'));
+    expect(cliExamples).toMatch(/npx sdd new --title[^\n]*\nnpx sdd status\nnpx sdd next\n/);
     expect(readme).toContain('@zbp:registry=https://nexus.zyzbp.cn/repository/npm-group/');
   });
 });

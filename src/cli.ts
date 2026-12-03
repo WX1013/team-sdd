@@ -23,6 +23,14 @@ export type CliDependencies = {
   packageManifest?: { name: string; version: string };
 };
 
+const sharedSkillPath = '.agents/skills/team-sdd/SKILL.md';
+const hostFirstRunChecks = {
+  claude: 'Claude Code：运行 /sdd:doctor 检查命令是否可用。',
+  codebuddy: 'CodeBuddy：运行 /sdd:doctor 检查命令是否可用。',
+  codex: 'Codex：运行 /sdd-doctor 检查命令是否可用。',
+  cursor: 'Cursor：在聊天中发送「请通过 Team SDD MCP 调用 sdd_doctor 检查当前项目」。',
+};
+
 function displayState(state: string): string {
   return state.charAt(0) + state.slice(1).toLowerCase().replaceAll('_', ' ');
 }
@@ -135,7 +143,7 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     const result = await projectAgentInstaller.sync(
       domainSkills === undefined ? { root, agents } : { root, agents, domainSkills },
     );
-    stdout += 'Shared Skills: .agents/skills/team-sdd/SKILL.md\n';
+    stdout += `Shared Skills: ${sharedSkillPath}\n`;
     if (result.installed.length > 0) stdout += `Agent files installed or updated:\n${result.installed.map((path) => `- ${path}`).join('\n')}\n`;
     if (result.unchanged.length > 0) stdout += `Agent files already current:\n${result.unchanged.map((path) => `- ${path}`).join('\n')}\n`;
     if (result.warnings.length > 0) stdout += `Agent installation warnings:\n${result.warnings.map((warning) => `- ${warning}`).join('\n')}\n`;
@@ -153,13 +161,31 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     .option('--skills <skills>', 'select optional domain Skills: all|core|none|zbp-aio-integration|zbp-message-integration')
     .option('--install', 'add this exact package as a project dev dependency')
     .option('--register-codex', 'register the project-local Codex marketplace')
-    .action(async (options: AgentSyncOptions) => {
+    .addOption(new Option('--checks-preset <preset>', 'select checks for a new Team SDD project configuration').choices(checkPresetNames))
+    .action(async (options: AgentSyncOptions & { checksPreset?: CheckPreset }) => {
       const selection = agentSelection(options);
       skillSelection(options);
-      await service.init();
+      const { checks } = await service.init({ checksPreset: options.checksPreset });
+      const checkSource = {
+        existing: '沿用已有配置',
+        explicit: '显式指定',
+        detected: '自动检测',
+        default: '未检测到项目清单，使用默认值',
+      }[checks.source];
       stdout += 'Initialized Team SDD repository.\n';
+      stdout += `checks.preset: ${checks.preset}（${checkSource}）\n`;
       await synchronizeAgents(selection, options);
-      if (selection.length === 0) stdout += 'No host adapter or MCP was configured by this command. Ask your Agent to read the shared Skill, or use the CLI directly.\n';
+      if (selection.length === 0) stdout += 'No host adapter or MCP was configured by this command.\n';
+
+      stdout += '\n开始使用 Team SDD\n';
+      const hostsToCheck = selection.filter((agent) => agent !== 'codex' || options.registerCodex);
+      if (hostsToCheck.length > 0) {
+        stdout += '请在对应宿主中重新打开项目，再检查原生入口。\n';
+        stdout += `${hostsToCheck.map((agent) => hostFirstRunChecks[agent]).join('\n')}\n\n`;
+      }
+      stdout += '在项目的 Agent 聊天中粘贴下面这句话，并附上你的需求或已有的 Delivery ID。\n';
+      stdout += `请读取 ${sharedSkillPath}。先检查是否已有相关 Delivery，再按 Team SDD 开始或继续交付，并说明当前宿主能否派发独立审查子智能体。\n\n`;
+      stdout += '走完整个交付时，每个 Spec 都需要独立子智能体审查。若当前宿主不支持，可先完成允许的步骤，再用支持该能力的宿主继续同一个 Delivery。\n';
     });
 
   const agents = program.command('agents');
@@ -185,12 +211,12 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
       else stdout += 'No stale managed Agent files found.\n';
     });
 
-  program.command('new <deliveryId>')
+  program.command('new [deliveryId]')
     .requiredOption('--title <title>')
     .requiredOption('--type <type>')
     .action(async (deliveryId, options) => {
-      await service.createDelivery({ id: deliveryId, title: options.title, type: options.type });
-      stdout += `Created ${deliveryId}.\n`;
+      const created = await service.createDelivery({ id: deliveryId, title: options.title, type: options.type });
+      stdout += `Created ${created.deliveryId}.\n`;
     });
 
   program.command('list').option('--json').action(async (options: { json?: boolean }) => {
@@ -218,16 +244,14 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     }
   });
 
-  program.command('status <deliveryId>').option('--json').action(async (deliveryId, options: { json?: boolean }) => {
-    const parsedDeliveryId = parseDeliveryId(deliveryId);
+  program.command('status [deliveryId]').option('--json').action(async (deliveryId, options: { json?: boolean }) => {
+    const status = await service.getStatus({ deliveryId });
     if (options.json) {
-      stdout += writeJson(await service.getStatus({ deliveryId: parsedDeliveryId }));
+      stdout += writeJson(status);
       return;
     }
-    const [{ delivery }, next] = await Promise.all([
-      service.getStatus({ deliveryId: parsedDeliveryId }),
-      service.getNext({ deliveryId: parsedDeliveryId }),
-    ]);
+    const { delivery } = status;
+    const next = await service.getNext({ deliveryId: delivery.id });
     const activeSpec = delivery.specs.find((spec) => spec.state !== 'DONE');
     const current = activeSpec && ['PLAN', 'CODE', 'CHECK'].includes(next.activity)
       ? `${activeSpec.id} / ${displayState(next.activity)}`
@@ -429,8 +453,9 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
       }
     });
 
-  program.command('next <deliveryId>').option('--subagents').option('--no-subagents').action(async (deliveryId, options: { subagents?: boolean }) => {
-    const result = await service.getNext({ deliveryId: parseDeliveryId(deliveryId), capabilities: options.subagents === undefined ? undefined : { subagents: options.subagents } });
+  program.command('next [deliveryId]').option('--subagents').option('--no-subagents').action(async (deliveryId, options: { subagents?: boolean }) => {
+    const result = await service.getNext({ deliveryId, capabilities: options.subagents === undefined ? undefined : { subagents: options.subagents } });
+    stdout += `Delivery: ${result.deliveryId}\n`;
     stdout += `Activity: ${result.activity}\n`;
     stdout += `Provider: ${result.skillRuntime.provider}\n`;
     stdout += `Skills: ${result.skillRuntime.skills.join(', ')}\n`;
@@ -492,7 +517,7 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     });
 
   const agent = program.command('agent');
-  agent.command('context <deliveryId>')
+  agent.command('context [deliveryId]')
     .option('--json')
     .option('--subagents')
     .option('--no-subagents')
@@ -514,7 +539,7 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
         fileRead: options.fileRead !== false,
         fileWrite: options.fileWrite !== false,
       };
-      const context = await agentContextService.getContext({ deliveryId: parseDeliveryId(deliveryId), capabilities });
+      const context = await agentContextService.getContext({ deliveryId, capabilities });
       stdout += options.json ? `${JSON.stringify(context, null, 2)}\n` : `${context.prompt}\n`;
     });
 

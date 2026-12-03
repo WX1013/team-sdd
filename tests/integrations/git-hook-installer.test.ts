@@ -68,6 +68,25 @@ describe('Git Hook installation', () => {
       findings: [expect.objectContaining({ code: 'GIT_PROJECT_ROOT_REQUIRED' })],
     });
     await expect(readFile(join(nested, '.githooks/pre-commit'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(createSddService({ root: nested }).init()).rejects.toMatchObject({ code: 'GIT_PROJECT_ROOT_REQUIRED' });
+    await expect(stat(join(nested, '.sdd'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('leaves the preset unset when init is blocked by an existing Hook', async () => {
+    const root = await createRoot();
+    await initGitRepository(root);
+    const hookPath = join(root, '.git/hooks/pre-commit');
+    const customHook = '#!/usr/bin/env sh\necho custom hook\n';
+    await writeFile(hookPath, customHook);
+    const service = createSddService({ root });
+
+    await expect(service.init({ checksPreset: 'maven' })).rejects.toMatchObject({ code: 'GIT_HOOK_CONFLICT' });
+    await expect(stat(join(root, '.sdd'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(hookPath, 'utf8')).resolves.toBe(customHook);
+
+    await rm(hookPath);
+    await expect(service.init({ checksPreset: 'go' })).resolves.toMatchObject({ checks: { preset: 'go', source: 'explicit' } });
+    await expect(readFile(join(root, '.githooks/pre-commit'), 'utf8')).resolves.toBe(gitHookContract);
   });
 
   it('rejects a symlinked Hook directory without changing the outside Hook', async () => {

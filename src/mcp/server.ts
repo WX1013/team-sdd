@@ -63,7 +63,7 @@ export function createMcpServer(): McpServer {
   }, async (input) => jsonResult(await tools.sdd_select_execution(input)));
   server.registerTool('sdd_new', {
     title: 'Create Team SDD delivery',
-    description: 'Create a new Team SDD Delivery in the explicit repository root.',
+    description: 'Create a new Team SDD Delivery. Omit id to allocate a numbered Delivery ID. The result includes deliveryId.',
     inputSchema: newInputSchema,
     annotations: mutationAnnotations,
   }, async (input) => jsonResult(await tools.sdd_new(input)));
@@ -75,13 +75,13 @@ export function createMcpServer(): McpServer {
   }, async (input) => jsonResult(await tools.sdd_spec_create(input)));
   server.registerTool('sdd_status', {
     title: 'Get Team SDD status',
-    description: 'Read current Delivery status from the explicit repository root.',
+    description: 'Read Delivery status. Omit deliveryId to select the sole unfinished Delivery.',
     inputSchema: statusInputSchema,
     annotations: readOnlyAnnotations,
   }, async (input) => jsonResult(await tools.sdd_status(input)));
   server.registerTool('sdd_next', {
     title: 'Get next Team SDD activity',
-    description: 'Read the next Engine-directed activity and its blockers.',
+    description: 'Read the next Engine-directed activity and its blockers. Omit deliveryId to select the sole unfinished Delivery.',
     inputSchema: nextInputSchema,
     annotations: readOnlyAnnotations,
   }, async (input) => jsonResult(await tools.sdd_next(input)));
@@ -123,7 +123,7 @@ export function createMcpServer(): McpServer {
   }, async (input) => jsonResult(await tools.sdd_submit_artifact(input)));
   server.registerTool('sdd_get_context', {
     title: 'Get Team SDD Agent Context',
-    description: 'Get Engine-governed agent instructions, paths, and blockers.',
+    description: 'Get Engine-governed agent instructions, paths, and blockers. Omit deliveryId to select the sole unfinished Delivery.',
     inputSchema: contextInputSchema,
     annotations: readOnlyAnnotations,
   }, async (input) => jsonResult(await tools.sdd_get_context(input)));

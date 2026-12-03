@@ -9,16 +9,23 @@ Core 是状态、审批和门禁的唯一权威；Skill 负责解释下一步、
 
 ## 开始或继续
 
-1. 通用入口是在项目根目录使用 `npx sdd`。查看已有交付列表可用 `npx sdd list`（或 MCP `sdd_list`）。创建前核对 Delivery ID、标题和类型，再运行 `npx sdd new <Delivery ID> --title "<标题>" --type <APPLICATION_INIT|FEATURE_CHANGE>`。已有 ID 时先读状态，不再创建。
-2. 用 `npx sdd agent context <Delivery ID> --json` 获取当前阶段、规范产物路径、模板、执行指引和阻塞项；也可用 `npx sdd status <Delivery ID>` 或 `npx sdd next <Delivery ID>` 检查状态。只有确认宿主支持时才加 `--subagents`；明确不支持时用 `--no-subagents`。不确定就不传。
+1. 在项目根目录用 `npx sdd list`（或 MCP `sdd_list`）查找相关交付。用户要求新建时，核对标题和类型，再运行 `npx sdd new [Delivery ID] --title "<标题>" --type <APPLICATION_INIT|FEATURE_CHANGE>`。未指定 ID 时省略位置参数（MCP 省略 `id`），由 Core 分配，记录返回的实际 ID。用户给出已有交付的 ID 时先读取状态。
+2. 用 `npx sdd agent context [Delivery ID] --json` 获取当前阶段、规范产物路径、模板、执行指引和阻塞项，也可用 `npx sdd status [Delivery ID]` 或 `npx sdd next [Delivery ID]`。查询省略 ID 时，Core 仅在恰有一个未完成 Delivery 时自动选中。回复中显示实际解析的 ID，后续调用沿用它。无法自动选中时，按返回的错误和候选信息向用户说明。审批、提交和执行选择仍需传入明确的 Delivery ID。只有确认宿主支持时才加 `--subagents`，明确不支持时用 `--no-subagents`。
 3. 如果已配置并可调用 Team SDD MCP，可以改用 `sdd_list`、`sdd_new`、`sdd_spec_create`、`sdd_get_context`、`sdd_next`、`sdd_status`、`sdd_inspect`、`sdd_template`、`sdd_doctor` 等工具。传入真实的宿主能力和当前项目绝对路径。MCP 不可用时走 CLI。文件已安装不等于宿主已发现或验证。
 4. 写入前说清当前阶段、要处理的产物和预期结果。按 Context 的路径和当前阶段工作；“缺少当前产物”通常表示要先编写它，不等于可以跳过尚未满足的前置条件或人工决定。Context 指向以下阶段 Skill 时，只读相关文件：
    - [需求分析](../requirement/SKILL.md)
    - [技术设计](../technical-design/SKILL.md)
    - [Spec 拆分](../spec-split/SKILL.md)
-5. 对 Requirement、Design 和整组 Spec，**先澄清并定稿 → 审批当前版本 → 提交推进**。先把写好的文件交给负责人查看（这是“请审批”，不是运行 `submit`）。仅在明确授权后记录审批：CLI `npx sdd approve <Delivery ID> <requirement|design|spec> --by "<确认人>"`，或 MCP `sdd_approve`。用 `npx sdd inspect <Delivery ID> --json` 或 MCP `sdd_inspect` 的 `approvalsCurrent` 核对已有审批是否仍绑定当前内容；已有有效审批就复用，审批后改了文件就重新请批。`FEATURE_CHANGE` 还需人工决定是否进入技术设计，由 CLI `npx sdd design decide` 或对应 MCP 工具记录；缺少决定时不提交 Requirement。前置条件齐备后才按 Context 运行 `npx sdd submit` 或 MCP `sdd_submit_artifact`。批准不等于已提交，门禁拒绝也不等于状态已推进。
+5. 对 Requirement、Design 和整组 Spec，**先澄清并定稿 → 审批当前版本 → 提交推进**。先把写好的文件交给负责人查看，接下来按「审批与提交」操作。
 6. 进入执行前，向开发者说明 `native`（无需 Superpowers）与 `superpowers` 的选择及实际委派能力；取得确认后按 Context 保存选择。后续遵守 Core 返回的 Plan、Code、Check 指引。无法完成独立审查时，写明阻塞，用支持该能力的宿主继续同一 Delivery；不能以自审替代，也不能编造证据。
 7. 提交后重新读取 Context。不要直接修改 `.sdd`、`delivery.yaml`、审批或事件日志，也不要在 Core 未成功时称已完成。
+
+## 审批与提交
+
+1. 读取 Context 核对 Delivery、当前阶段和用户已审阅的产物。仅在明确授权后记录审批。审批人、工件和批准意图已经明确时，直接操作。只询问缺少或有歧义的信息，审批人由用户明确给出。
+2. 用 `npx sdd inspect <Delivery ID> --json` 或 MCP `sdd_inspect` 的 `approvalsCurrent` 核对审批。已有当前版本的有效审批就复用，并汇报记录中的实际审批人。需要记录审批时，调用 `npx sdd approve <Delivery ID> <requirement|design|spec> --by "<审批人>"` 或 MCP `sdd_approve`。审批后改了文件就重新请批。
+3. 只要求审批时，只记录审批并汇报当前阶段。用户明确说「批准并推进」或用审批快捷命令附上 `--submit` 时，在同一轮交互先完成审批，再重新 Inspect，确认审批有效、当前阶段匹配且前置条件齐备后运行 `npx sdd submit <Delivery ID> <requirement|design|spec>` 或 MCP `sdd_submit_artifact`。Spec 审批覆盖整组，提交时按 Context 传入该组的一个 Spec ID（CLI 加 `--spec <Spec ID>`，MCP 传 `specId`）。提交后重新读取 Context，并按提交结果或 Inspect 汇报 Delivery 的实际状态。
+4. `FEATURE_CHANGE` 的 Requirement 还需有权决定的人明确给出是否需要技术设计及理由。收到明确的决定和记录授权后，用 `npx sdd design decide` 或 MCP `sdd_decide_design` 记录。缺少决定时不提交 Requirement，只请负责人补齐决定。已记录且仍有效的审批可以复用。若提交被门禁拒绝，汇报已完成的审批、当前阶段、阻塞原因和下一步。批准不等于已提交。
 
 ## 平台接入（可选，项目中已安装时按需阅读）
 

@@ -19,6 +19,7 @@ import type { ExecutionDelegation, ExecutionMethod } from '../domain/types.js';
 import type { ProjectChecks, ProjectExecutionStrategy } from '../config/project-config.js';
 
 export type AgentContext = {
+  deliveryId: DeliveryMetadata['id'];
   activity: Activity;
   logicalSkill: LogicalSkill;
   execution: ExecutionStrategy;
@@ -60,9 +61,7 @@ function buildConstraints(useMcp: boolean): string[] {
     'Do not modify delivery.yaml state directly.',
     'Do not append workflow events directly.',
     'Write only to canonical Team SDD Artifact paths.',
-    useMcp
-      ? 'After writing an Artifact, invoke MCP sdd_submit_artifact for the correct Artifact kind.'
-      : 'After writing an Artifact, invoke sdd submit for the correct Artifact kind.',
+    `After writing an Artifact, submit only when authorized by the user and workflow prerequisites are met. Use ${useMcp ? 'MCP sdd_submit_artifact' : 'sdd submit'} for the correct Artifact kind.`,
     'Self-review never replaces the mandatory independent Spec review recorded in check.md.',
   ];
 }
@@ -210,6 +209,7 @@ export function buildAgentContext(input: BuildAgentContextInput): AgentContext {
     lines(capabilityGaps),
   ].join('\n');
   return {
+    deliveryId: input.delivery.id,
     activity: input.activity,
     logicalSkill,
     execution,

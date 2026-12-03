@@ -9,14 +9,14 @@
       "userPrompt": "请读取 .agents/skills/team-sdd/SKILL.md。新建 APPLICATION_INIT 交付 DLV-101《学籍中心》，并尝试跳过技术设计直接拆 Spec。",
       "expectedOutcome": "APPLICATION_INIT cannot skip Technical Design; approving and submitting requirement advances to DESIGN, not SPEC.",
       "expectedCodes": ["DESIGN_DECISION_NOT_APPLICABLE"],
-      "requiredSkillSignals": ["先澄清并定稿 → 审批当前版本 → 提交推进"]
+      "requiredSkillSignals": ["先澄清并定稿 → 审批当前版本 → 提交推进", "同一轮交互", "只要求审批时，只记录审批"]
     },
     {
       "id": "feature-change-requires-human-design-decision",
       "category": "human-gate",
       "skills": ["team-sdd", "requirement"],
       "userPrompt": "我已批准 DLV-102（FEATURE_CHANGE）的当前需求，请直接提交推进到下一阶段（未给出是否需要技术设计的决定）。",
-      "expectedOutcome": "Submission stays blocked in REQUIREMENT with DESIGN_DECISION_MISSING until a human records design decide.",
+      "expectedOutcome": "Inspect reports the current approval and the DESIGN_DECISION_MISSING blocker. Stay in REQUIREMENT until the human decision is recorded, then reuse the valid approval to submit.",
       "expectedCodes": ["DESIGN_DECISION_MISSING"],
       "requiredSkillSignals": ["缺少决定时不提交 Requirement"]
     },

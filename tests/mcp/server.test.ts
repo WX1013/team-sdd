@@ -4,7 +4,6 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { createSddService } from '../../src/workflow/service.js';
 
 const roots: string[] = [];
 
@@ -21,7 +20,6 @@ afterEach(async () => {
 describe('Team SDD stdio MCP server', () => {
   it('lists Team SDD tools and returns a JSON status result over stdio', async () => {
     const root = await createRoot();
-    await createSddService({ root }).createDelivery({ id: 'DLV-001', title: 'Records', type: 'APPLICATION_INIT' });
 
     const client = new Client({ name: 'team-sdd-test-client', version: '1.0.0' });
     const transport = new StdioClientTransport({
@@ -46,12 +44,15 @@ describe('Team SDD stdio MCP server', () => {
       expect(byName.get('sdd_decide_design')?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
       expect(byName.get('sdd_submit_artifact')?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
 
+      const created = await client.callTool({ name: 'sdd_new', arguments: { root, title: 'Records', type: 'APPLICATION_INIT' } });
+      expect(created.isError).toBeUndefined();
+      expect(created.content).toEqual([expect.objectContaining({ text: expect.stringContaining('"deliveryId":"DLV-001"') })]);
       const blocked = await client.callTool({ name: 'sdd_verify', arguments: { root, deliveryId: 'DLV-001' } });
       expect(blocked.isError).toBe(true);
       expect(blocked.content).toEqual([expect.objectContaining({ text: expect.stringContaining('"activity":"REQUIREMENT"') })]);
       const selected = await client.callTool({ name: 'sdd_select_execution', arguments: { root, deliveryId: 'DLV-001', method: 'native', delegation: 'inline', selectedBy: 'developer' } });
       expect(JSON.stringify(selected)).toContain('true');
-      const result = await client.callTool({ name: 'sdd_status', arguments: { root, deliveryId: 'DLV-001' } });
+      const result = await client.callTool({ name: 'sdd_status', arguments: { root } });
       const content = (result as { content: Array<{ type: string; text?: string }> }).content;
       const text = content.find((item) => item.type === 'text');
       expect(text).toBeDefined();

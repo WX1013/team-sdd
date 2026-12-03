@@ -18,6 +18,43 @@ afterEach(async () => {
 });
 
 describe('Team SDD workflow service', () => {
+  it('allocates distinct IDs for simultaneous creates above existing numeric IDs', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.createDelivery({ id: 'DLV-009', title: 'Old', type: 'APPLICATION_INIT' });
+    await service.createDelivery({ id: 'DLV-FEATURE', title: 'Named', type: 'FEATURE_CHANGE' });
+    const results = await Promise.all(['First', 'Second'].map((title) => createSddService({ root }).createDelivery({ title, type: 'FEATURE_CHANGE' })));
+    expect(results.map(({ deliveryId }) => deliveryId).sort()).toEqual(['DLV-010', 'DLV-011']);
+    for (const { deliveryId } of results) {
+      await expect(service.events({ deliveryId })).resolves.toEqual([expect.objectContaining({ type: 'delivery.created', deliveryId })]);
+    }
+  });
+
+  it('excludes completed Deliveries from implicit selection and reports ambiguities', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.createDelivery({ id: 'DLV-001', title: 'Closed', type: 'APPLICATION_INIT' });
+    const path = join(root, 'sdd/deliveries/DLV-001/delivery.yaml');
+    await writeFile(path, (await readFile(path, 'utf8')).replace('state: REQUIREMENT', 'state: DONE'));
+    await expect(service.getStatus({})).rejects.toMatchObject({ code: 'NO_ACTIVE_DELIVERY' });
+    await service.createDelivery({ id: 'DLV-002', title: 'Active', type: 'FEATURE_CHANGE' });
+    await expect(service.getStatus({})).resolves.toMatchObject({ delivery: { id: 'DLV-002' } });
+    await service.createDelivery({ id: 'DLV-003', title: 'Also active', type: 'FEATURE_CHANGE' });
+    await expect(service.getStatus({})).rejects.toMatchObject({ code: 'AMBIGUOUS_ACTIVE_DELIVERY', message: expect.stringMatching(/DLV-002.*DLV-003/) });
+    await expect(service.getStatus({ deliveryId: 'DLV-001' })).resolves.toMatchObject({ delivery: { state: 'DONE' } });
+  });
+
+  it('preserves historical numeric reservations and asks for an explicit ID if metadata is unreadable', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.createDelivery({ id: 'DLV-999', title: 'Archived', type: 'APPLICATION_INIT' });
+    await rm(join(root, 'sdd/deliveries/DLV-999'), { recursive: true });
+    await mkdir(join(root, 'sdd/deliveries/DLV-1000'));
+    await expect(service.createDelivery({ title: 'New', type: 'FEATURE_CHANGE' })).resolves.toMatchObject({ deliveryId: 'DLV-1001' });
+    await expect(service.getNext({})).rejects.toMatchObject({ code: 'ACTIVE_DELIVERY_UNDETERMINED', message: expect.stringContaining('DLV-1000') });
+    await expect(service.getNext({ deliveryId: 'DLV-1001' })).resolves.toMatchObject({ deliveryId: 'DLV-1001' });
+  });
+
   it('initializes a repository and creates a Delivery in REQUIREMENT', async () => {
     const root = await createRoot();
     const service = createSddService({ root });

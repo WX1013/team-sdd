@@ -12,34 +12,35 @@ const deliveryIdSchema = z.string().regex(/^DLV-[A-Za-z0-9][A-Za-z0-9_-]*$/).tra
 const specIdSchema = z.string().regex(/^SP-[A-Za-z0-9][A-Za-z0-9_-]*$/).transform(parseSpecId);
 
 export const rootOnlyInputSchema = z.object({ root: rootSchema }).strict();
-export const statusInputSchema = z.object({ root: rootSchema, deliveryId: deliveryIdSchema }).strict();
+const deliveryInputSchema = rootOnlyInputSchema.extend({ deliveryId: deliveryIdSchema });
+export const statusInputSchema = deliveryInputSchema.extend({ deliveryId: deliveryIdSchema.optional() });
 const capabilitiesSchema = z.object({
   skills: z.boolean().optional(), slashCommands: z.boolean().optional(), subagents: z.boolean().optional(), worktrees: z.boolean().optional(),
   shell: z.boolean().optional(), fileRead: z.boolean().optional(), fileWrite: z.boolean().optional(), mcp: z.boolean().optional(),
 }).strict();
 export const nextInputSchema = statusInputSchema.extend({ capabilities: capabilitiesSchema.optional() }).strict();
-export const verifyInputSchema = statusInputSchema;
-export const inspectInputSchema = statusInputSchema;
+export const verifyInputSchema = deliveryInputSchema;
+export const inspectInputSchema = deliveryInputSchema;
 export const doctorInputSchema = rootOnlyInputSchema;
 export const listInputSchema = rootOnlyInputSchema;
-export const approveInputSchema = statusInputSchema.extend({ artifact: z.enum(['requirement', 'design', 'spec']), approvedBy: z.string().trim().min(1) }).strict();
+export const approveInputSchema = deliveryInputSchema.extend({ artifact: z.enum(['requirement', 'design', 'spec']), approvedBy: z.string().trim().min(1) }).strict();
 export const newInputSchema = z.object({
   root: rootSchema,
-  id: deliveryIdSchema,
+  id: deliveryIdSchema.optional(),
   title: z.string().min(1),
   type: z.enum(['APPLICATION_INIT', 'FEATURE_CHANGE']),
 }).strict();
-export const specCreateInputSchema = statusInputSchema.extend({
+export const specCreateInputSchema = deliveryInputSchema.extend({
   id: specIdSchema,
   title: z.string().min(1),
   dependencies: z.array(specIdSchema).optional(),
   acceptanceCriteria: z.array(z.string().regex(/^AC-\d+$/)).optional(),
 }).strict();
-export const templateInputSchema = statusInputSchema.extend({
+export const templateInputSchema = deliveryInputSchema.extend({
   kind: z.enum(['requirement', 'design', 'spec', 'plan', 'check']),
   specId: specIdSchema.optional(),
 }).strict();
-export const selectExecutionInputSchema = statusInputSchema.extend({
+export const selectExecutionInputSchema = deliveryInputSchema.extend({
   method: z.enum(executionMethods), delegation: z.enum(executionDelegations), selectedBy: z.string().trim().min(1), reason: z.string().optional(),
 }).strict();
 export const submitInputSchema = z.object({
@@ -54,10 +55,10 @@ export const submitInputSchema = z.object({
   }).strict().optional(),
 }).strict();
 export const contextInputSchema = nextInputSchema;
-export const assessDesignInputSchema = statusInputSchema.extend({
+export const assessDesignInputSchema = deliveryInputSchema.extend({
   impacts: z.array(z.enum(designImpacts)), reason: z.string().min(1),
 }).strict();
-export const decideDesignInputSchema = statusInputSchema.extend({
+export const decideDesignInputSchema = deliveryInputSchema.extend({
   required: z.boolean(), reason: z.string().min(1), approvedBy: z.string().trim().min(1),
 }).strict();
 

@@ -6,7 +6,9 @@ description: 查看 Team SDD Delivery 的受治理状态。用户要求 /sdd-sta
 <!-- Team SDD managed: v1 -->
 # Team SDD：状态
 
-先以当前项目根目录和用户给出的 Delivery ID 调用 `mcp__team-sdd__sdd_get_context`，再调用 `mcp__team-sdd__sdd_status`。若 MCP 不可用，从项目根目录运行 `npx sdd agent context <Delivery ID> --json` 和 `npx sdd status <Delivery ID> --json` 替代。将两项响应仅作为内部结构化数据处理。面向用户的内容必须使用简体中文；不得展示原始 JSON、MCP 响应包络或 Core 结果原文。保留 Delivery/Spec ID、状态枚举和错误码。
+先以当前项目根目录和可选的 Delivery ID 调用 `mcp__team-sdd__sdd_get_context`，再使用 Context 返回的 `deliveryId` 调用 `mcp__team-sdd__sdd_status`。若 MCP 不可用，从项目根目录运行 `npx sdd agent context [Delivery ID] --json` 和 `npx sdd status <已解析的 Delivery ID> --json` 替代。将两项响应仅作为内部结构化数据处理。面向用户的内容必须使用简体中文；不得展示原始 JSON、MCP 响应包络或 Core 结果原文。保留 Delivery/Spec ID、状态枚举和错误码。
+
+用户省略 Delivery ID 时，首次查询省略 `deliveryId`（CLI 省略位置参数）。Core 仅在恰有一个未完成 Delivery 时自动选中。后续调用传入已解析的 ID，并在回复中显示它。如果首次查询未能选中，说明错误和候选 ID，等用户明确选择后再继续。
 
 只按以下形式呈现：
 

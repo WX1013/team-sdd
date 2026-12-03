@@ -1,5 +1,5 @@
 import { replaceTextFile } from '../storage/atomic-write.js';
-import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
 import { z } from 'zod';
@@ -9,6 +9,23 @@ import { defaultLogicalSkillRoutes, selectableLogicalSkillSkills, skillProviders
 
 export const checkPresetNames = ['node', 'maven', 'gradle', 'go', 'python', 'dotnet'] as const;
 export type CheckPreset = (typeof checkPresetNames)[number];
+
+export const projectCheckManifests = {
+  node: { pattern: /^package\.json$/, artifact: 'package.json' },
+  maven: { pattern: /^pom\.xml$/, artifact: 'pom.xml' },
+  gradle: { pattern: /^build\.gradle(?:\.kts)?$/, artifact: 'build.gradle' },
+  go: { pattern: /^go\.mod$/, artifact: 'go.mod' },
+  python: { pattern: /^(?:pyproject\.toml|requirements\.txt|setup\.py)$/, artifact: 'pyproject.toml' },
+  dotnet: { pattern: /\.(?:csproj|slnx?)$/i, artifact: '*.csproj' },
+} satisfies Record<CheckPreset, { pattern: RegExp; artifact: string }>;
+
+export async function detectProjectCheckPresets(root: string): Promise<CheckPreset[]> {
+  const entries = await readdir(root, { withFileTypes: true }).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return [];
+  });
+  return checkPresetNames.filter((preset) => entries.some((entry) => entry.isFile() && projectCheckManifests[preset].pattern.test(entry.name)));
+}
 
 export type ProjectChecks = {
   test: readonly [string, ...string[]];
@@ -172,11 +189,7 @@ const projectConfigSchema = z.preprocess((raw) => {
 export const defaultProjectConfig: ProjectConfig = {
   version: 1,
   execution: { method: 'native', delegation: 'auto' },
-  checks: {
-    test: ['npm', 'test'],
-    typecheck: ['npm', 'run', 'typecheck'],
-    build: ['npm', 'run', 'build'],
-  },
+  checks: checkPresets.node,
 };
 
 function configPath(root: string): string {
@@ -216,13 +229,44 @@ export async function readProjectConfig(root: string): Promise<ProjectConfig> {
   return result.data;
 }
 
-export async function initializeProjectConfig(root: string): Promise<void> {
+export type InitializedChecks = {
+  preset: CheckPreset;
+  source: 'existing' | 'explicit' | 'detected' | 'default';
+};
+
+export async function initializeProjectConfig(root: string, requestedPreset?: CheckPreset): Promise<InitializedChecks> {
+  if (requestedPreset !== undefined && !checkPresetNames.includes(requestedPreset)) {
+    throw new DomainError('CHECK_PRESET_UNSUPPORTED', `Unsupported check preset. Choose one of: ${checkPresetNames.join(', ')}.`);
+  }
+
+  async function readExistingChecks(): Promise<InitializedChecks> {
+    const config = await readProjectConfig(root);
+    const preset = detectCheckPreset(config.checks) ?? 'node';
+    if (requestedPreset !== undefined && requestedPreset !== preset) {
+      throw new DomainError('CHECK_PRESET_ALREADY_CONFIGURED', `checks.preset is already ${preset}. To change it, run npx sdd config set checks.preset ${requestedPreset}.`);
+    }
+    return { preset, source: 'existing' };
+  }
+
+  await assertProjectConfigPathsSafe(root);
+  const existing = await lstat(configPath(root)).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (existing) return readExistingChecks();
+
+  const candidates = requestedPreset === undefined ? await detectProjectCheckPresets(root) : [];
+  if (candidates.length > 1) {
+    throw new DomainError('CHECK_PRESET_AMBIGUOUS', `Multiple check presets match root project manifests: ${candidates.join(', ')}. Rerun init with --checks-preset <preset> to select one.`);
+  }
+  const preset = requestedPreset ?? candidates[0] ?? 'node';
+  const source = requestedPreset !== undefined ? 'explicit' : candidates.length > 0 ? 'detected' : 'default';
   try {
-    await writeProjectConfig(root, defaultProjectConfig, 'wx');
+    await writeProjectConfig(root, { ...defaultProjectConfig, checks: checkPresets[preset] }, 'wx');
+    return { preset, source };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    // Validate existing config without replacing project choices or comments.
-    await readProjectConfig(root);
+    return readExistingChecks();
   }
 }
 

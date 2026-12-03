@@ -19,6 +19,18 @@ afterEach(async () => {
 });
 
 describe('sdd CLI', () => {
+  it('creates a numbered Delivery and resolves read-only commands without an ID', async () => {
+    const root = await createRoot();
+    const result = await runCli(['new', '--title', 'Records', '--type', 'APPLICATION_INIT'], root);
+    expect(result).toMatchObject({ exitCode: 0, stdout: 'Created DLV-001.\n' });
+    const status = await runCli(['status', '--json'], root);
+    expect(JSON.parse(status.stdout).delivery.id).toBe('DLV-001');
+    await expect(runCli(['next'], root)).resolves.toMatchObject({ exitCode: 0, stdout: expect.stringContaining('Delivery: DLV-001') });
+    const context = await runCli(['agent', 'context', '--json'], root);
+    expect(JSON.parse(context.stdout).deliveryId).toBe('DLV-001');
+    await expect(runCli(['approve', 'requirement', '--by', 'Reviewer'], root)).resolves.toMatchObject({ exitCode: 1 });
+  });
+
   it.each([[], ['agents']].map((prefix) => ({ prefix })))('prints help without an error exit ($prefix)', async ({ prefix }) => {
     const result = await runCli([...prefix, '--help'], await createRoot());
     expect(result).toMatchObject({ exitCode: 0, stderr: '', stdout: expect.stringContaining('Usage:') });

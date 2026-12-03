@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ArtifactStore, deliveryDirectory, sha256, type ArtifactKind } from '../artifacts/artifact-store.js';
 import { auditDelivery, auditRepository } from '../audit/repository-audit.js';
 import type { AuditFinding, AuditResult } from '../audit/types.js';
-import { checkPresetNames, checkPresets, defaultProjectConfig, detectCheckPreset, gradleWrapperFile, initializeProjectConfig, readProjectConfig, writeProjectConfig, type CheckPreset, type ProjectConfig, type ProjectExecutionStrategy } from '../config/project-config.js';
+import { checkPresetNames, checkPresets, defaultProjectConfig, detectCheckPreset, detectProjectCheckPresets, gradleWrapperFile, initializeProjectConfig, projectCheckManifests, readProjectConfig, writeProjectConfig, type CheckPreset, type InitializedChecks, type ProjectConfig, type ProjectExecutionStrategy } from '../config/project-config.js';
 import { DomainError } from '../domain/errors.js';
 import { transitionDelivery } from '../domain/transitions.js';
 import { designImpacts, parseDeliveryId, parseSpecId, type ApprovalArtifact, type DeliveryId, type DeliveryMetadata, type DeliveryType, type DesignDecision, type DesignImpact, type ExecutionMethod, type ExecutionDelegation, type SpecId, type SpecSummary, type WorkflowEvent } from '../domain/types.js';
@@ -21,10 +21,12 @@ import type { ResolvedSkillRuntime } from '../runtime/skill-runtime.js';
 import { LocalDeliveryRepository, LocalEventRepository } from '../storage/local-repositories.js';
 import { assertProjectPath } from '../storage/project-paths.js';
 
+const fixableHookCodes = new Set(['GIT_HOOK_MISSING', 'GIT_HOOK_INVALID', 'GIT_HOOKS_PATH_INVALID']);
+
 export type DeliveryRef = { deliveryId: DeliveryId };
-export type InitInput = Record<string, never>;
+export type InitInput = { checksPreset?: CheckPreset };
 export type CreateDeliveryInput = {
-  id: string;
+  id?: string;
   title: string;
   type: DeliveryType;
 };
@@ -33,6 +35,8 @@ export type DecideDesignInput = DeliveryRef & { required: boolean; reason: strin
 export type SelectExecutionInput = DeliveryRef & { method: ExecutionMethod; delegation: ExecutionDelegation; selectedBy: string; reason?: string };
 export type ApproveInput = DeliveryRef & { artifact: ApprovalArtifact; approvedBy: string };
 export type CommandResult = { ok: true };
+export type InitResult = CommandResult & { checks: InitializedChecks };
+export type CreateDeliveryResult = CommandResult & { deliveryId: DeliveryId };
 export type StatusResult = { delivery: DeliveryMetadata };
 export type DeliveryListItem = {
   id: DeliveryId;
@@ -56,6 +60,7 @@ export type ListDeliveriesResult = {
 };
 export type VerificationResult = GateResult & { activity: Activity };
 export type NextResult = {
+  deliveryId: DeliveryId;
   activity: Activity;
   requiredArtifacts: string[];
   blockers: GateFinding[];
@@ -96,18 +101,18 @@ export type SubmissionResult = {
 };
 
 export type SddService = {
-  init(input?: InitInput): Promise<CommandResult>;
-  createDelivery(input: CreateDeliveryInput): Promise<CommandResult>;
+  init(input?: InitInput): Promise<InitResult>;
+  createDelivery(input: CreateDeliveryInput): Promise<CreateDeliveryResult>;
   assessDesign(input: AssessDesignInput): Promise<DesignDecision>;
   decideDesign(input: DecideDesignInput): Promise<CommandResult>;
   selectExecution(input: SelectExecutionInput): Promise<CommandResult>;
   setExecutionDefaults(input: { method?: ExecutionMethod; delegation?: ExecutionDelegation }): Promise<ProjectConfig>;
   createSpecPack(input: CreateSpecPackInput): Promise<CommandResult>;
   listDeliveries(): Promise<ListDeliveriesResult>;
-  getStatus(input: DeliveryRef): Promise<StatusResult>;
+  getStatus(input: Partial<DeliveryRef>): Promise<StatusResult>;
   approve(input: ApproveInput): Promise<CommandResult>;
   submitArtifact(input: SubmitArtifactInput): Promise<SubmissionResult>;
-  getNext(input: DeliveryRef & { capabilities?: Partial<AgentCapabilities> }): Promise<NextResult>;
+  getNext(input: Partial<DeliveryRef> & { capabilities?: Partial<AgentCapabilities> }): Promise<NextResult>;
   verify(input: DeliveryRef): Promise<VerificationResult>;
   verifyRepository(input: { mode: 'hook' | 'ci' }): Promise<AuditResult>;
   doctor(input?: { fix?: boolean }): Promise<DoctorResult>;
@@ -142,6 +147,100 @@ export function createSddService({ root, nodeVersion = process.versions.node }: 
 
   async function getDelivery(id: DeliveryId): Promise<DeliveryMetadata> {
     return deliveries.read(parseDeliveryId(id));
+  }
+
+  async function readDirectoryEntries(directory: string) {
+    await assertProjectPath(root, directory, 'directory');
+    try {
+      return await readdir(directory, { withFileTypes: true });
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+  }
+
+  async function nextNumberedDeliveryId(): Promise<DeliveryId> {
+    const [deliveryEntries, eventEntries] = await Promise.all([
+      readDirectoryEntries(join(root, 'sdd', 'deliveries')),
+      readDirectoryEntries(join(root, '.sdd', 'events')),
+    ]);
+    const names = [
+      ...deliveryEntries.map(({ name }) => name),
+      ...eventEntries.filter(({ name }) => name.endsWith('.jsonl')).map(({ name }) => name.slice(0, -6)),
+    ];
+    let highest = 0n;
+    for (const name of names) {
+      const match = /^DLV-(\d+)$/i.exec(name);
+      if (!match) continue;
+      const number = BigInt(match[1]!);
+      if (number > highest) highest = number;
+    }
+    return parseDeliveryId(`DLV-${String(highest + 1n).padStart(3, '0')}`);
+  }
+
+  async function listDeliveries(): Promise<ListDeliveriesResult> {
+    const entries = await readDirectoryEntries(join(root, 'sdd', 'deliveries'));
+    const items: DeliveryListItem[] = [];
+    const invalid: InvalidDeliveryItem[] = [];
+    const dirs = entries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort();
+
+    for (const name of dirs) {
+      let parsedId: DeliveryId;
+      try {
+        parsedId = parseDeliveryId(name);
+      } catch (error) {
+        invalid.push({
+          id: name,
+          path: join('sdd', 'deliveries', name),
+          code: error instanceof DomainError ? error.code : 'INVALID_DELIVERY_ID',
+          message: errorMessage(error),
+        });
+        continue;
+      }
+      try {
+        const delivery = await deliveries.read(parsedId);
+        const activity = resolveActivity(delivery);
+        const active = delivery.specs.find((spec) => spec.state !== 'DONE');
+        const completedSpecCount = delivery.specs.filter((spec) => spec.state === 'DONE').length;
+        items.push({
+          id: delivery.id,
+          title: delivery.title,
+          type: delivery.type,
+          state: delivery.state,
+          activity,
+          ...(active ? { activeSpec: { id: active.id, title: active.title, state: active.state } } : {}),
+          specCount: delivery.specs.length,
+          completedSpecCount,
+        });
+      } catch (error) {
+        invalid.push({
+          id: parsedId,
+          path: join('sdd', 'deliveries', parsedId, 'delivery.yaml'),
+          code: error instanceof DomainError ? error.code : 'INVALID_DELIVERY_METADATA',
+          message: errorMessage(error),
+        });
+      }
+    }
+
+    return { deliveries: items, invalid };
+  }
+
+  async function resolveDeliveryId(deliveryId: DeliveryId | undefined): Promise<DeliveryId> {
+    if (deliveryId !== undefined) return parseDeliveryId(deliveryId);
+
+    const { deliveries, invalid } = await listDeliveries();
+    const active = deliveries.filter(({ state }) => state !== 'DONE');
+    const unreadable = invalid.filter(({ code }) => code !== 'INVALID_DELIVERY_ID');
+    if (unreadable.length > 0) {
+      throw new DomainError('ACTIVE_DELIVERY_UNDETERMINED', `Cannot determine the active Delivery because some metadata is unreadable: ${unreadable.map(({ id }) => id).join(', ')}. Run sdd list or provide a Delivery ID explicitly.`);
+    }
+    if (active.length === 0) {
+      throw new DomainError('NO_ACTIVE_DELIVERY', 'No unfinished Delivery found. Use sdd new to create one or sdd list to find a completed Delivery ID.');
+    }
+    if (active.length > 1) {
+      throw new DomainError('AMBIGUOUS_ACTIVE_DELIVERY', `Multiple unfinished Deliveries: ${active.map(({ id }) => id).join(', ')}. Run sdd list for details and provide a Delivery ID explicitly.`);
+    }
+    return active[0]!.id;
   }
 
   async function getProjectConfigOrDefault(): Promise<ProjectConfig> {
@@ -186,7 +285,7 @@ export function createSddService({ root, nodeVersion = process.versions.node }: 
       blockers: verification.ok ? [] : verification.findings,
       capabilities, projectExecution: config.execution, projectChecks: config.checks, logicalSkillOverrides: config.logicalSkills,
     });
-    return { activity: verification.activity, requiredArtifacts, blockers: context.blockers, skillRuntime: context.skillRuntime };
+    return { deliveryId: delivery.id, activity: verification.activity, requiredArtifacts, blockers: context.blockers, skillRuntime: context.skillRuntime };
   }
 
   function diagnosticFinding(code: string, message: string, artifact: string, nextStep: string): AuditFinding {
@@ -279,35 +378,37 @@ function errorMessage(error: unknown): string {
   }
 
   return {
-    async init(): Promise<CommandResult> {
-      await initializeProjectConfig(root);
+    async init(input): Promise<InitResult> {
       const inspection = await inspectGitHook(root);
-      if (inspection.findings.some(({ code }) => code === 'GIT_REPOSITORY_REQUIRED')) return { ok: true };
-      const gitFailure = inspection.findings.find(({ code }) => code === 'GIT_UNAVAILABLE');
-      if (gitFailure) throw new DomainError(gitFailure.code, gitFailure.message);
-      await installGitHook(root);
-      return { ok: true };
+      const outsideGit = inspection.findings.some(({ code }) => code === 'GIT_REPOSITORY_REQUIRED');
+      if (!outsideGit) {
+        const blocker = inspection.findings.find(({ code }) => !fixableHookCodes.has(code));
+        if (blocker) throw new DomainError(blocker.code, blocker.message);
+      }
+      const checks = await initializeProjectConfig(root, input?.checksPreset);
+      if (!outsideGit) await installGitHook(root);
+      return { ok: true, checks };
     },
 
-    async createDelivery(input): Promise<CommandResult> {
-      const id = parseDeliveryId(input.id);
+    async createDelivery(input): Promise<CreateDeliveryResult> {
+      const requestedId = input.id === undefined ? undefined : parseDeliveryId(input.id);
       if (!input.title.trim()) throw new DomainError('DELIVERY_TITLE_REQUIRED', 'Delivery title is required');
       if (input.type !== 'APPLICATION_INIT' && input.type !== 'FEATURE_CHANGE') {
         throw new DomainError('DELIVERY_TYPE_INVALID', 'Delivery type must be APPLICATION_INIT or FEATURE_CHANGE.');
       }
-      const delivery: DeliveryMetadata = {
-        id,
-        title: input.title.trim(),
-        type: input.type,
-        state: 'REQUIREMENT',
-        approvals: {},
-        specs: [],
-      };
-      return withDeliveryMutation(id, async () => {
-        await deliveries.create(delivery);
-        await events.append({ type: 'delivery.created', deliveryId: id, occurredAt: new Date().toISOString() });
-        return { ok: true };
-      }, true);
+      for (;;) {
+        const id = requestedId ?? await nextNumberedDeliveryId();
+        try {
+          return await withDeliveryMutation(id, async (): Promise<CreateDeliveryResult> => {
+            await deliveries.create({ id, title: input.title.trim(), type: input.type, state: 'REQUIREMENT', approvals: {}, specs: [] });
+            await events.append({ type: 'delivery.created', deliveryId: id, occurredAt: new Date().toISOString() });
+            return { ok: true, deliveryId: id };
+          }, true);
+        } catch (error) {
+          // If another creator acquired this ID first, discover the next one under the same rules.
+          if (requestedId !== undefined || !(error instanceof DomainError && error.code === 'DELIVERY_ALREADY_EXISTS')) throw error;
+        }
+      }
     },
 
     async assessDesign(input): Promise<DesignDecision> {
@@ -401,64 +502,10 @@ function errorMessage(error: unknown): string {
       return { ok: true };
     }),
 
-    async listDeliveries(): Promise<ListDeliveriesResult> {
-      const directory = join(root, 'sdd', 'deliveries');
-      await assertProjectPath(root, directory, 'directory');
-      let entries: Array<{ isDirectory(): boolean; isSymbolicLink(): boolean; name: string }>;
-      try {
-        entries = await readdir(directory, { withFileTypes: true });
-      } catch (error: unknown) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { deliveries: [], invalid: [] };
-        throw error;
-      }
-
-      const items: DeliveryListItem[] = [];
-      const invalid: InvalidDeliveryItem[] = [];
-      const dirs = entries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink()).map((entry) => entry.name).sort();
-
-      for (const name of dirs) {
-        let parsedId: DeliveryId;
-        try {
-          parsedId = parseDeliveryId(name);
-        } catch (error) {
-          invalid.push({
-            id: name,
-            path: join('sdd', 'deliveries', name),
-            code: error instanceof DomainError ? error.code : 'INVALID_DELIVERY_ID',
-            message: errorMessage(error),
-          });
-          continue;
-        }
-        try {
-          const delivery = await deliveries.read(parsedId);
-          const activity = resolveActivity(delivery);
-          const active = delivery.specs.find((spec) => spec.state !== 'DONE');
-          const completedSpecCount = delivery.specs.filter((spec) => spec.state === 'DONE').length;
-          items.push({
-            id: delivery.id,
-            title: delivery.title,
-            type: delivery.type,
-            state: delivery.state,
-            activity,
-            ...(active ? { activeSpec: { id: active.id, title: active.title, state: active.state } } : {}),
-            specCount: delivery.specs.length,
-            completedSpecCount,
-          });
-        } catch (error) {
-          invalid.push({
-            id: parsedId,
-            path: join('sdd', 'deliveries', parsedId, 'delivery.yaml'),
-            code: error instanceof DomainError ? error.code : 'INVALID_DELIVERY_METADATA',
-            message: errorMessage(error),
-          });
-        }
-      }
-
-      return { deliveries: items, invalid };
-    },
+    listDeliveries,
 
     async getStatus(input): Promise<StatusResult> {
-      return { delivery: await getDelivery(input.deliveryId) };
+      return { delivery: await getDelivery(await resolveDeliveryId(input.deliveryId)) };
     },
 
     approve: deliveryMutation(async (input: ApproveInput): Promise<CommandResult> => {
@@ -751,7 +798,6 @@ function errorMessage(error: unknown): string {
       }
 
       let hookInspection = await inspectGitHook(root);
-      const fixableHookCodes = new Set(['GIT_HOOK_MISSING', 'GIT_HOOK_INVALID', 'GIT_HOOKS_PATH_INVALID']);
       const hasHookConflict = hookInspection.findings.some(({ code }) => code === 'GIT_HOOK_CONFLICT');
       if (input.fix && !hasHookConflict && hookInspection.findings.some(({ code }) => fixableHookCodes.has(code))) {
         const hookWasMissing = hookInspection.findings.some(({ code }) => code === 'GIT_HOOK_MISSING' || code === 'GIT_HOOK_INVALID');
@@ -863,7 +909,7 @@ function errorMessage(error: unknown): string {
     },
 
     async getNext(input): Promise<NextResult> {
-      const delivery = await getDelivery(input.deliveryId);
+      const delivery = await getDelivery(await resolveDeliveryId(input.deliveryId));
       return nextFor(delivery, input.capabilities);
     },
   };
@@ -902,39 +948,14 @@ async function isRegularRuntimeFile(root: string): Promise<boolean> {
 }
 
 async function inspectPresetManifest(root: string, preset: Exclude<CheckPreset, 'node'>): Promise<AuditFinding | undefined> {
-  const candidates: Record<Exclude<CheckPreset, 'node'>, { files: readonly string[]; artifact: string }> = {
-    maven: { files: ['pom.xml'], artifact: 'pom.xml' },
-    gradle: { files: ['build.gradle', 'build.gradle.kts'], artifact: 'build.gradle' },
-    go: { files: ['go.mod'], artifact: 'go.mod' },
-    python: { files: ['pyproject.toml', 'requirements.txt', 'setup.py'], artifact: 'pyproject.toml' },
-    dotnet: { files: [], artifact: '*.csproj' },
-  };
-  const spec = candidates[preset];
-  let foundManifest = false;
-  if (preset === 'dotnet') {
-    try {
-      const entries = await readdir(root, { withFileTypes: true });
-      foundManifest = entries.some((entry) => entry.isFile() && /\.(?:csproj|slnx?)$/i.test(entry.name));
-    } catch {
-      foundManifest = false;
-    }
-  } else {
-    for (const file of spec.files) {
-      try {
-        await access(join(root, file));
-        foundManifest = true;
-        break;
-      } catch {
-        // try next candidate
-      }
-    }
-  }
-  if (!foundManifest) {
+  const { artifact } = projectCheckManifests[preset];
+  const manifestFound = await detectProjectCheckPresets(root).then((presets) => presets.includes(preset), () => false);
+  if (!manifestFound) {
     return {
       code: 'PROJECT_MANIFEST_MISSING',
-      message: `Check preset ${preset} expects a project manifest (${spec.artifact}) in the repository root.`,
-      artifact: spec.artifact,
-      nextStep: `Add ${spec.artifact} or switch checks.preset with sdd config set checks.preset <node|maven|gradle|go|python|dotnet>.`,
+      message: `Check preset ${preset} expects a project manifest (${artifact}) in the repository root.`,
+      artifact,
+      nextStep: `Add ${artifact} or switch checks.preset with sdd config set checks.preset <node|maven|gradle|go|python|dotnet>.`,
     };
   }
   if (preset === 'gradle') {
