@@ -14,6 +14,7 @@ import { createSddService } from './workflow/service.js';
 import { createProjectAgentInstaller, installCurrentPackage, parseAgentSelection, parseSkillSelection, registerCodexProjectMarketplace, type ProjectAgentInstaller } from './agents/index.js';
 import { evaluateAgentHookPayload, isGovernedStatePath } from './integrations/agent-guard.js';
 import { packageManifest as currentPackageManifest } from './package-info.js';
+import { openUrlInBrowser, startUiServer, type UiServerHandle } from './ui/index.js';
 
 export type CliResult = { exitCode: number; stdout: string; stderr: string };
 export type CliDependencies = {
@@ -21,6 +22,8 @@ export type CliDependencies = {
   installCurrentPackage?: typeof installCurrentPackage;
   registerCodexProjectMarketplace?: typeof registerCodexProjectMarketplace;
   packageManifest?: { name: string; version: string };
+  openBrowser?: (url: string) => void;
+  waitForUiShutdown?: (handle: UiServerHandle) => Promise<void>;
 };
 
 const sharedSkillPath = '.agents/skills/team-sdd/SKILL.md';
@@ -630,6 +633,62 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
           ])
         : [undefined, undefined];
       stdout += renderArtifactTemplate({ kind: 'check', delivery, spec: specSummary, specMarkdown, checks });
+    });
+
+  program.command('ui')
+    .description('Start local read-only real-time SDD visualizer')
+    .option('--port <port>', 'Port to listen on (127.0.0.1 only)')
+    .option('--no-open', 'Do not automatically open the browser')
+    .action(async (options: { port?: string; open?: boolean }) => {
+      const explicitPort = options.port !== undefined;
+      let port = 4173;
+      if (explicitPort) {
+        const parsed = Number(options.port);
+        if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+          throw new Error(`Invalid port: ${options.port}. Expected an integer between 0 and 65535.`);
+        }
+        port = parsed;
+      }
+
+      let handle: UiServerHandle;
+      try {
+        handle = await startUiServer({ root, port });
+      } catch (error: unknown) {
+        if (!explicitPort && (error as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+          handle = await startUiServer({ root, port: 0 });
+        } else {
+          throw error;
+        }
+      }
+
+      const startupMessage = `Team SDD 只读实时可视化已启动：${handle.url}\n监听工作目录：${root}\n按 Ctrl+C 停止服务。\n`;
+      if (dependencies.waitForUiShutdown) {
+        stdout += startupMessage;
+      } else {
+        process.stdout.write(startupMessage);
+      }
+
+      if (options.open !== false) {
+        (dependencies.openBrowser ?? openUrlInBrowser)(handle.url);
+      }
+
+      try {
+        if (dependencies.waitForUiShutdown) {
+          await dependencies.waitForUiShutdown(handle);
+        } else {
+          await new Promise<void>((resolve) => {
+            const onSignal = () => {
+              process.off('SIGINT', onSignal);
+              process.off('SIGTERM', onSignal);
+              resolve();
+            };
+            process.on('SIGINT', onSignal);
+            process.on('SIGTERM', onSignal);
+          });
+        }
+      } finally {
+        await handle.close();
+      }
     });
 
   try {

@@ -165,6 +165,7 @@ Requirement → Technical Design（按类型/人工决定） → Spec Pack → P
 
 ```bash
 npx sdd list
+npx sdd ui
 npx sdd new --title "会员中心 V1" --type APPLICATION_INIT
 npx sdd status
 npx sdd next
@@ -175,6 +176,24 @@ npx sdd template check DLV-001 --spec SP-001
 npx sdd verify DLV-001
 npx sdd doctor
 ```
+
+### 本地只读可视化（`sdd ui`）
+
+想直观查看当前工作目录下的所有交付进度、画布流转与 `.md` 产物时，可在项目根目录启动本地只读实时界面：
+
+```bash
+# 默认监听 127.0.0.1:4173 并自动打开浏览器（端口被占用时自动选择空闲端口）
+npx sdd ui
+
+# 指定端口或禁用自动打开浏览器
+npx sdd ui --port 4310 --no-open
+```
+
+主要能力：
+- **Delivery 看板**：按「未开始 / 进行中 / 已完成」三列展示当前工作目录的交付，支持按编号或名称搜索；点击卡片从右侧滑出详情抽屉查看全阶段进度，点击底部「进入交付画布」下钻。
+- **交付流程画布**：在一个 Delivery 内以 6 列空间画布展示「需求基线 → 设计方案 → Spec 包 → Plan 与编码 → Plan 检查 → Delivery 检查」的流转关系与橙色待处理阻塞项，支持平滑缩放、拖拽与「聚焦阻塞」高亮；点击任意节点在抽屉查看更新与审批信息、关联需求、检查项与任务明细。
+- **Markdown 文档预览与事件审计**：内置「文档预览」支持按文件树浏览全部 `.md` 产物（渲染预览 / 原文切换与右侧大纲目录），并在「事件审计」中查看 `.sdd/events/<DLV-xxx>.jsonl` 的只追加时间线。
+- **只读、实时与离线安全**：服务仅监听本机 `127.0.0.1` 且不提供任何写入接口，通过 SSE 监听 `.sdd/` 与 `sdd/deliveries/` 变更自动刷新；前端资源完全内嵌、无外网 CDN 依赖，内网离线环境可直接使用。
 
 ### 审批、状态与事件
 
