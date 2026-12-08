@@ -102,7 +102,7 @@ function statusWithPrefix(line: string, prefix: string): CheckStatus | undefined
 }
 
 export function hasPassingSpecEvidence(value: string | undefined): boolean {
-  if (!value) return false;
+  if (!value || findUnfilledTemplatePlaceholder(value)) return false;
   const direct = statusWithPrefix(value, '');
   if (direct) return direct === 'PASS';
   const labeled = statusWithPrefix(value, `(?:Tests?|Build|Static Checks?)${separator}`);

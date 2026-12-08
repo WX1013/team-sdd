@@ -7,6 +7,7 @@ export const UI_JS: string = `
     workspace: { name: 'workspace', rootPath: '', checksPreset: '' },
     deliveries: [],
     invalid: [],
+    updating: [],
   };
   var deliveryMap = {};
   var mdCache = {};
@@ -42,6 +43,7 @@ export const UI_JS: string = `
     viewDocs: document.getElementById('view-docs'),
     viewEvents: document.getElementById('view-events'),
     overviewInvalid: document.getElementById('overview-invalid'),
+    overviewUpdating: document.getElementById('overview-updating'),
     overviewKanban: document.getElementById('overview-kanban'),
     canvasViewport: document.getElementById('canvas-viewport'),
     canvasWorld: document.getElementById('canvas-world'),
@@ -108,6 +110,18 @@ export const UI_JS: string = `
     return type || '';
   }
 
+  function formatLocalTime(value) {
+    if (!value || value === '—') return '—';
+    var date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    var pad = function (n) { return String(n).padStart(2, '0'); };
+    var offset = -date.getTimezoneOffset();
+    var zone = offset === 0 ? 'GMT' : 'GMT' + (offset < 0 ? '-' : '+') +
+      pad(Math.floor(Math.abs(offset) / 60)) + ':' + pad(Math.abs(offset) % 60);
+    return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) +
+      ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + ' ' + zone;
+  }
+
   function deliveryMetrics(d) {
     var totalSpecs = d.specs.length;
     var doneSpecs = d.specs.filter(function (s) { return s.state === 'DONE'; }).length;
@@ -115,8 +129,18 @@ export const UI_JS: string = `
     var doneTasks = d.specs.reduce(function (sum, s) {
       return sum + s.plan.tasks.filter(function (t) { return t.state === 'done'; }).length;
     }, 0);
-    var headingOnlyInProgress = d.specs.filter(function (s) { return s.state === 'CODE' && !s.plan.tracksProgress && s.plan.tasks.length; });
-    var codeProgress = headingOnlyInProgress.length ? totalTasks + ' 个任务，进行中' : doneTasks + '/' + totalTasks;
+    var trackedPlans = d.specs.filter(function (s) { return s.plan.tracksProgress; });
+    var trackedTotal = trackedPlans.reduce(function (sum, s) { return sum + s.plan.tasks.length; }, 0);
+    var trackedDone = trackedPlans.reduce(function (sum, s) {
+      return sum + s.plan.tasks.filter(function (t) { return t.state === 'done'; }).length;
+    }, 0);
+    var untrackedActive = d.specs.reduce(function (sum, s) {
+      return sum + (s.state === 'CODE' && !s.plan.tracksProgress ? s.plan.tasks.length : 0);
+    }, 0);
+    var progress = [];
+    if (trackedTotal) progress.push(trackedDone + '/' + trackedTotal);
+    if (untrackedActive) progress.push(untrackedActive + ' 个任务，进行中');
+    var codeProgress = progress.join(' · ') || doneTasks + '/' + totalTasks;
     var passedChecks = d.specs.filter(function (s) { return s.check.status === 'done'; }).length;
     var blockers = []
       .concat(d.requirement.blockers || [])
@@ -436,6 +460,8 @@ export const UI_JS: string = `
   // LEVEL 1: 3-Column Delivery Kanban Board (未开始 / 进行中 / 已完成)
   // =========================================================================
   function renderOverviewKanban() {
+    els.overviewUpdating.classList.toggle('hidden', !snapshot.updating.length);
+    els.overviewUpdating.textContent = snapshot.updating.length ? '更新中 · ' + snapshot.updating.join('，') : '';
     if (snapshot.invalid && snapshot.invalid.length > 0) {
       els.overviewInvalid.classList.remove('hidden');
       els.overviewInvalid.textContent = '发现 ' + snapshot.invalid.length + ' 个元数据异常的 Delivery：' +
@@ -470,7 +496,7 @@ export const UI_JS: string = `
               '<div class="kanban-card-title">' + escapeHtml(d.title) + '</div>' +
               '<div class="kanban-card-foot">' +
                 '<span>最后更新</span>' +
-                '<span class="mono">' + escapeHtml(d.updatedAt || '—') + '</span>' +
+                '<span class="mono">' + escapeHtml(formatLocalTime(d.updatedAt)) + '</span>' +
               '</div>' +
             '</article>';
           }).join('')
@@ -509,7 +535,7 @@ export const UI_JS: string = `
       markdown: '# ' + d.id + ' · ' + d.title + '\\n\\n' +
         '- 类型：' + deliveryTypeLabel(d.type) + '\\n' +
         '- 状态：' + d.simpleStatus.label + '\\n' +
-        '- 最后更新：' + d.updatedAt + '\\n' +
+        '- 最后更新：' + formatLocalTime(d.updatedAt) + '\\n' +
         '- 需求：' + (d.requirement.reqs.join(', ') || '暂无') + '（' + d.requirement.statusText + '）\\n' +
         '- 设计方案：' + d.design.statusText + '（覆盖 ' + d.design.reqCoverage + '）\\n' +
         '- Spec 包：' + m.doneSpecs + ' / ' + m.totalSpecs + ' DONE\\n' +
@@ -588,7 +614,7 @@ export const UI_JS: string = `
         decisionConfirmation: d.designDecision.confirmation,
         chips: [deliveryTypeLabel(d.type), 'required=' + d.designDecision.required],
         blockers: [],
-        markdown: '# 人工设计决定\\n\\n- 是否需要设计：' + BACKTICK + d.designDecision.required + BACKTICK + '\\n- 决定人：' + d.designDecision.by + '（' + d.designDecision.at + '）\\n- 理由：' + d.designDecision.reason,
+        markdown: '# 人工设计决定\\n\\n- 是否需要设计：' + BACKTICK + d.designDecision.required + BACKTICK + '\\n- 决定人：' + d.designDecision.by + '（' + formatLocalTime(d.designDecision.at) + '）\\n- 理由：' + d.designDecision.reason,
       });
       edges.push({ from: 'req', to: 'decision', state: 'done' });
     }
@@ -1226,7 +1252,7 @@ export const UI_JS: string = `
 
       var updateMetaHtml = (node.updatedAt || node.updatedBy || showApprovalFields || confirmationHtml)
         ? '<div class="drawer-section"><div class="drawer-section-title">' + (showApprovalFields ? '更新与审批信息' : '更新信息') + '</div><div class="kv-list">' +
-          '<div class="kv-row"><span class="kv-key">更新时间</span><span class="kv-val mono">' + escapeHtml(node.updatedAt || '—') + '</span></div>' +
+          '<div class="kv-row"><span class="kv-key">更新时间</span><span class="kv-val mono">' + escapeHtml(formatLocalTime(node.updatedAt)) + '</span></div>' +
           '<div class="kv-row"><span class="kv-key">更新人</span><span class="kv-val">' + escapeHtml(node.updatedBy || '—') + '</span></div>' +
           (showApprovalFields
             ? '<div class="kv-row"><span class="kv-key">审批人</span><span class="kv-val">' + approverHtml + '</span></div>' +
@@ -1460,7 +1486,7 @@ export const UI_JS: string = `
       return '<div class="event-row">' +
         '<span class="event-dot ' + (toneDot[ev.tone] || 'dot-muted') + '"></span>' +
         '<div class="event-box">' +
-          '<div class="event-box-top"><span class="mono" style="font-weight:600;">' + escapeHtml(ev.type) + '</span><span class="mono" style="color:var(--muted);">' + escapeHtml(ev.time) + '</span></div>' +
+          '<div class="event-box-top"><span class="mono" style="font-weight:600;">' + escapeHtml(ev.type) + '</span><span class="mono" style="color:var(--muted);">' + escapeHtml(formatLocalTime(ev.time)) + '</span></div>' +
           '<div>' + escapeHtml(ev.detail) + '</div>' +
           '<div style="color:var(--muted);">执行主体：' + escapeHtml(ev.actor) + '</div>' +
         '</div>' +
@@ -1505,7 +1531,10 @@ export const UI_JS: string = `
 
   function loadSnapshot(isLiveRefresh) {
     return fetch('/api/snapshot', { cache: 'no-store' })
-      .then(function (res) { return res.json(); })
+      .then(function (res) {
+        if (!res.ok) throw new Error('Snapshot request failed');
+        return res.json();
+      })
       .then(function (data) {
         snapshot = data;
         deliveryMap = {};

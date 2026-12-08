@@ -215,7 +215,7 @@ npx sdd ui --port 4310 --no-open
 - **Delivery 看板**：按「未开始 / 进行中 / 已完成」三列展示当前工作目录的交付，支持按编号或名称搜索；点击卡片从右侧滑出详情抽屉查看全阶段进度，点击底部「进入交付画布」下钻。
 - **交付流程画布**：在一个 Delivery 内以 6 列空间画布展示「需求基线 → 设计方案 → Spec 包 → Plan 与编码 → Plan 检查 → Delivery 检查」的流转关系与橙色待处理阻塞项，支持平滑缩放、拖拽与「聚焦阻塞」高亮；点击任意节点在抽屉查看更新与审批信息、关联需求、检查项与任务明细。
 - **Markdown 文档预览与事件审计**：内置「文档预览」支持按文件树浏览全部 `.md` 产物（渲染预览 / 原文切换与右侧大纲目录），并在「事件审计」中查看 `.sdd/events/<DLV-xxx>.jsonl` 的只追加时间线。
-- **只读、实时与离线安全**：服务默认监听 `127.0.0.1`，可通过 `--host` 显式指定监听地址。只读接口校验 Host 和 Origin，拒绝跨站请求。Markdown 预览限 2 MiB，页面脚本使用逐响应生成的 CSP nonce。界面通过 SSE 监听 `.sdd/` 与 `sdd/deliveries/` 变更自动刷新；前端资源完全内嵌、无外网 CDN 依赖，内网离线环境可直接使用。
+- **只读、实时与离线安全**：服务默认监听 `127.0.0.1`，局域网访问时，用 `--host <本机局域网 IP>` 绑定并通过同一个 IP 打开页面。通配监听地址 `0.0.0.0` 和 `::` 不会把网卡 IP 加入 Host 白名单。只读接口校验 Host 和 Origin，拒绝跨站请求。Markdown 预览限 2 MiB，页面脚本使用逐响应生成的 CSP nonce。界面通过 SSE 监听 `.sdd/` 与 `sdd/deliveries/` 变更自动刷新。即使漏掉文件变更通知，手动刷新页面时的快照缓存也最多保留 5 秒。前端资源完全内嵌、无外网 CDN 依赖，内网离线环境可直接使用。
 
 SPEC 阶段可使用 `npx sdd spec update <Delivery ID> <Spec ID> --title <标题>` 修改标题。修改 `spec.md` 的 AC 后，用 `--acceptance-criterion <AC IDs...>` 同步元数据。用 `--depends-on <Spec IDs...>` 更新依赖，用 `--clear-dependencies` 清空依赖。使用 `npx sdd spec remove <Delivery ID> <Spec ID>` 将没有被其他 Pack 依赖的 Spec 移到 `specs/.removed/`。修改文件或移除 Pack 后需重新批准整组 Spec，再运行 `npx sdd submit <Delivery ID> spec`。
 
@@ -308,7 +308,7 @@ npx sdd verify --ci
 npx sdd verify --ci --strict-active
 ```
 
-`repair <id>` 默认预览，`--apply` 才写入。它可以补齐派生目录、将本机进程已经退出且超过 60 秒的锁移出活动位置，以及在事件和产物 hash 能验证时补齐最后一次中断操作的元数据。其他历史不一致需要人工检查。
+`repair <id>` 默认预览，`--apply` 才写入。它可以补齐派生目录、将本机进程已经退出且超过 60 秒的锁移出活动位置，清除超过 60 秒的旧版空锁和遗留锁暂存目录，以及在事件和产物 hash 能验证时补齐最后一次中断操作的元数据。其他历史不一致需要人工检查。
 
 新 Spec 集审批使用固定的 ID 排序，不依赖系统语言。已有审批会尝试兼容旧的排序，不会自动改写；若旧区域排序仍无法匹配，需由人工核对后按流程处理，不能直接改 hash。
 

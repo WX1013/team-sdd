@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -39,6 +39,62 @@ describe('Team SDD workflow service', () => {
     await expect(service.repair({ deliveryId, apply: true })).resolves.toMatchObject({ applied: true });
     await expect(access(lock)).rejects.toMatchObject({ code: 'ENOENT' });
   }, 15000);
+
+  it('repairs an empty legacy lock after the initialization window expires', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Legacy lock', type: 'FEATURE_CHANGE' });
+    const directory = join(root, 'sdd/deliveries', deliveryId);
+    const lock = join(directory, '.workflow-mutation.lock');
+    await mkdir(join(directory, 'specs'));
+    await mkdir(lock);
+    await expect(service.repair({ deliveryId })).resolves.toMatchObject({ actions: [] });
+    const old = new Date(Date.now() - 70_000);
+    await utimes(lock, old, old);
+    await expect(service.repair({ deliveryId })).resolves.toMatchObject({ actions: ['Clear the expired workflow lock.'] });
+    await expect(service.repair({ deliveryId, apply: true })).resolves.toMatchObject({
+      applied: true,
+      actions: ['Clear the expired workflow lock.'],
+    });
+    await expect(access(lock)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('previews and removes abandoned mutation staging directories older than 60 seconds', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Staging cleanup', type: 'FEATURE_CHANGE' });
+    const directory = join(root, 'sdd/deliveries', deliveryId);
+    await mkdir(join(directory, 'specs'));
+    const old = new Date(Date.now() - 70_000);
+    const empty = '.workflow-mutation.pending-empty';
+    const abandoned = '.workflow-mutation.pending-abandoned';
+    const fresh = '.workflow-mutation.pending-fresh';
+    const live = '.workflow-mutation.pending-live';
+    const linked = '.workflow-mutation.pending-linked';
+    for (const name of [empty, abandoned, fresh, live]) {
+      await mkdir(join(directory, name));
+    }
+    for (const [name, pid] of [[abandoned, 2147483647], [live, process.pid]] as const) {
+      const prepared = join(directory, name, '.workflow-mutation.lock');
+      await mkdir(prepared);
+      await writeFile(join(prepared, 'owner.json'), JSON.stringify({ pid, hostname: hostname(), createdAt: old.toISOString() }));
+    }
+    await symlink(join(directory, 'specs'), join(directory, linked), 'dir');
+    for (const name of [empty, abandoned, live]) await utimes(join(directory, name), old, old);
+
+    const actions = [abandoned, empty].map((name) => 'Remove abandoned workflow lock staging directory ' + name + '.');
+    await expect(service.repair({ deliveryId })).resolves.toMatchObject({ applied: false, actions });
+    await expect(access(join(directory, abandoned))).resolves.toBeUndefined();
+    await expect(access(join(directory, empty))).resolves.toBeUndefined();
+    await expect(service.repair({ deliveryId, apply: true })).resolves.toMatchObject({ applied: true, actions });
+    for (const name of [empty, abandoned]) {
+      await expect(access(join(directory, name))).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+    for (const name of [fresh, live, linked]) {
+      await expect(access(join(directory, name))).resolves.toBeUndefined();
+    }
+    await expect(service.repair({ deliveryId })).resolves.toMatchObject({ actions: [] });
+  });
 
   it('binds approval to the previewed hash and records how it was confirmed', async () => {
     const root = await createRoot();

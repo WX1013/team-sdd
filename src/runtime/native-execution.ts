@@ -51,8 +51,8 @@ export function nativeExecutionInstructions(
     ? '完成后调用 sdd_submit_artifact，提交 kind=plan 和当前 Spec ID。'
     : '完成后运行 `npx sdd submit <Delivery ID> plan --spec <Spec ID>`。';
   const submitCheck = mcp
-    ? '完成后调用 sdd_submit_artifact，提交 kind=check、当前 Spec ID 及 tests、build、staticChecks 证据。'
-    : '完成后运行 `npx sdd submit <Delivery ID> check --spec <Spec ID> --tests "<测试证据>" --build "<构建证据>" --static-check "<静态检查证据>"`，用实际结果替换占位项。';
+    ? '完成后调用 sdd_submit_artifact，提交 kind=check、当前 Spec ID 及 tests、build、staticChecks 证据。每条证据填写实际通过的命令，格式为「命令: PASS」。'
+    : '完成后运行 `npx sdd submit <Delivery ID> check --spec <Spec ID> --tests "<测试命令>: PASS" --build "<构建命令>: PASS" --static-check "<静态检查命令>: PASS"`，用实际通过的命令替换占位项。';
   switch (logicalSkill) {
     case 'implementation-plan':
       return [...nativePlanInstructions, submitPlan];

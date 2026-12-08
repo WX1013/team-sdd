@@ -34,6 +34,7 @@ import { markdownSections, visibleMarkdown } from '../markdown/structure.js';
 import type { Activity } from '../runtime/next-context.js';
 import { assertProjectPath } from '../storage/project-paths.js';
 import { createSddService, type InvalidDeliveryItem } from '../workflow/service.js';
+import { uiErrorMessage } from './errors.js';
 
 export type UiSimpleStatusKey = 'not_started' | 'in_progress' | 'done';
 export type UiNodeStatus = 'done' | 'active' | 'blocked' | 'stale' | 'pending' | 'skipped';
@@ -190,6 +191,7 @@ export type UiWorkspaceSnapshot = {
   };
   deliveries: UiDeliveryView[];
   invalid: InvalidDeliveryItem[];
+  updating: string[];
   configError?: { code: string; message: string };
 };
 
@@ -199,11 +201,11 @@ const DESIGN_REQUIRED_SECTIONS = [
   'Observability', 'Deployment', 'Compatibility / Migration', 'Test Strategy', 'Technical Risks', 'Requirement Coverage',
 ] as const;
 
-function formatTimestamp(isoOrDate?: string | Date): string {
+function snapshotTimestamp(isoOrDate?: string | Date): string {
   if (!isoOrDate) return '—';
   const date = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
   if (Number.isNaN(date.getTime())) return String(isoOrDate).slice(0, 16);
-  return date.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+  return date.toISOString();
 }
 
 function shortHash(hash: string): string {
@@ -409,7 +411,7 @@ function summarizeEvent(event: WorkflowEvent, titles: ReadonlyMap<string, string
   return {
     type: event.type,
     actor,
-    time: formatTimestamp(event.occurredAt),
+    time: snapshotTimestamp(event.occurredAt),
     detail,
     tone,
   };
@@ -421,7 +423,7 @@ function toApprovalView(approval: Approval | undefined, isCurrent: boolean): UiA
     valid: isCurrent,
     by: approval.approvedBy,
     hash: shortHash(approval.hash),
-    at: formatTimestamp(approval.approvedAt),
+    at: snapshotTimestamp(approval.approvedAt),
     confirmation: approval.confirmation ?? null,
   };
 }
@@ -448,12 +450,19 @@ function posixRelativeDeliveryPath(deliveryId: DeliveryId, ...segments: string[]
   return posix.join('sdd', 'deliveries', deliveryId, ...segments);
 }
 
-async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: ProjectConfig): Promise<UiDeliveryView> {
+async function mutationInProgress(root: string, id: string): Promise<boolean> {
+  try {
+    const lock = join(deliveryDirectory(root, parseDeliveryId(id)), '.workflow-mutation.lock');
+    await assertProjectPath(root, lock, 'directory');
+    return (await lstat(lock)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: ProjectConfig, updating: boolean): Promise<UiDeliveryView> {
   const service = createSddService({ root });
   const artifacts = new ArtifactStore(root);
-  const mutationInProgress = () => lstat(join(deliveryDirectory(root, deliveryId), '.workflow-mutation.lock'))
-    .then((info) => info.isDirectory(), () => false);
-  const updating = await mutationInProgress();
   const [inspection, rawEvents] = await Promise.all([
     service.inspect({ deliveryId, config }),
     service.events({ deliveryId }),
@@ -506,7 +515,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: P
         by: delivery.design.approvedBy ?? String(designDecisionEvent?.metadata?.approvedBy ?? '尚未记录'),
         confirmation: delivery.design.confirmation ?? null,
         reason: delivery.design.reason,
-        at: formatTimestamp(designDecisionEvent?.occurredAt ?? deliveryYamlFile.mtime),
+        at: snapshotTimestamp(designDecisionEvent?.occurredAt ?? deliveryYamlFile.mtime),
       }
     : null;
 
@@ -634,7 +643,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: P
         specPath: posixRelativeDeliveryPath(deliveryId, 'specs', spec.id, 'spec.md'),
         specExists: specFile.exists,
         specSummary: specFile.unsafe ? '路径不安全' : extractFirstSummary(specFile.content, `${spec.title} 规格说明`),
-        specUpdatedAt: formatTimestamp(specFile.mtime ?? latestEvent?.occurredAt),
+        specUpdatedAt: snapshotTimestamp(specFile.mtime ?? latestEvent?.occurredAt),
         plan: {
           path: posixRelativeDeliveryPath(deliveryId, 'specs', spec.id, 'plan.md'),
           exists: planFile.exists,
@@ -643,7 +652,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: P
           tasks,
           tracksProgress: hasCheckboxes || spec.state === 'CHECK' || spec.state === 'DONE',
           changedFiles,
-          updatedAt: formatTimestamp(planFile.mtime ?? latestEvent?.occurredAt),
+          updatedAt: snapshotTimestamp(planFile.mtime ?? latestEvent?.occurredAt),
         },
         check: {
           path: posixRelativeDeliveryPath(deliveryId, 'specs', spec.id, 'check.md'),
@@ -658,7 +667,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: P
           blockingIssues,
           acSummary,
           blockers: checkBlockers,
-          updatedAt: formatTimestamp(checkFile.mtime ?? latestEvent?.occurredAt),
+          updatedAt: snapshotTimestamp(checkFile.mtime ?? latestEvent?.occurredAt),
         },
       };
     }),
@@ -707,7 +716,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: P
       status: reqStatus,
       statusText: reqFile.unsafe ? '路径不安全' : reqStatusText,
       approval: reqApproval,
-      updatedAt: formatTimestamp(reqFile.mtime ?? delivery.approvals.requirement?.approvedAt),
+      updatedAt: snapshotTimestamp(reqFile.mtime ?? delivery.approvals.requirement?.approvedAt),
     },
     {
       group: '交付级文档',
@@ -719,7 +728,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: P
       status: designStatus,
       statusText: designFile.unsafe ? '路径不安全' : designStatusText,
       approval: designApproval,
-      updatedAt: formatTimestamp(designFile.mtime ?? delivery.approvals.design?.approvedAt),
+      updatedAt: snapshotTimestamp(designFile.mtime ?? delivery.approvals.design?.approvedAt),
     },
     {
       group: '交付级文档',
@@ -731,7 +740,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: P
       status: delCheckStatus,
       statusText: delCheckFile.unsafe ? '路径不安全' : delCheckStatusText,
       approval: null,
-      updatedAt: formatTimestamp(delCheckFile.mtime),
+      updatedAt: snapshotTimestamp(delCheckFile.mtime),
     },
   ];
 
@@ -782,7 +791,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: P
   const latestMtime = [reqFile.mtime, designFile.mtime, delCheckFile.mtime, deliveryYamlFile.mtime]
     .filter((d): d is Date => Boolean(d))
     .sort((a, b) => b.getTime() - a.getTime())[0];
-  const updatedAt = latestEventTime ?? formatTimestamp(latestMtime);
+  const updatedAt = latestEventTime ?? snapshotTimestamp(latestMtime);
   const simpleStatus = deriveSimpleStatus(delivery, approvalsCurrent.requirement);
 
   return {
@@ -791,7 +800,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: P
     type: delivery.type,
     state: delivery.state,
     activity,
-    updating: updating || await mutationInProgress(),
+    updating: updating || await mutationInProgress(root, deliveryId),
     simpleStatus,
     updatedAt,
     updatedBy: latestEventActor,
@@ -804,7 +813,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: P
       reqs: reqIds,
       approval: reqApproval,
       summary: extractFirstSummary(reqFile.content, `共 ${reqIds.length} 项基线需求`),
-      updatedAt: formatTimestamp(reqFile.mtime ?? delivery.approvals.requirement?.approvedAt ?? latestEvent?.occurredAt),
+      updatedAt: snapshotTimestamp(reqFile.mtime ?? delivery.approvals.requirement?.approvedAt ?? latestEvent?.occurredAt),
       updatedBy: delivery.approvals.requirement?.approvedBy ?? latestEventActor,
       blockers: reqBlockers,
     },
@@ -823,7 +832,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: P
       summary: designSkipped
         ? `已豁免技术设计：${designDecision?.reason ?? ''}`
         : extractFirstSummary(designFile.content, '技术架构与需求覆盖设计'),
-      updatedAt: formatTimestamp(designFile.mtime ?? delivery.approvals.design?.approvedAt ?? designDecisionEvent?.occurredAt ?? latestEvent?.occurredAt),
+      updatedAt: snapshotTimestamp(designFile.mtime ?? delivery.approvals.design?.approvedAt ?? designDecisionEvent?.occurredAt ?? latestEvent?.occurredAt),
       updatedBy: delivery.approvals.design?.approvedBy ?? designDecision?.by ?? latestEventActor,
       blockers: designBlockers,
     },
@@ -838,7 +847,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: P
       integration: delivery.state === 'DONE' && integrationState === 'pending' ? 'pass' : integrationState,
       regression: delivery.state === 'DONE' && regressionState === 'pending' ? 'pass' : regressionState,
       acceptance: delivery.state === 'DONE' && acceptanceState === 'pending' ? 'pass' : acceptanceState,
-      updatedAt: formatTimestamp(delCheckFile.mtime ?? latestEvent?.occurredAt),
+      updatedAt: snapshotTimestamp(delCheckFile.mtime ?? latestEvent?.occurredAt),
       updatedBy: latestEventActor,
       blockers: delCheckBlockers,
     },
@@ -851,35 +860,40 @@ export async function buildWorkspaceSnapshot(root: string): Promise<UiWorkspaceS
   const service = createSddService({ root });
   const [listResult, configResult] = await Promise.all([
     service.listDeliveries(),
-    service.getConfig().then((config) => ({ config, configError: undefined, configured: true })).catch(async (error: unknown) => {
+    service.getConfig().then((config) => ({ config, configError: undefined, configured: true })).catch(async () => {
       const missing = await lstat(join(root, '.sdd/config.yaml')).then(() => false, (failure: NodeJS.ErrnoException) => failure.code === 'ENOENT');
       const configError = missing ? undefined : {
         code: 'PROJECT_CONFIG_INVALID',
-        message: error instanceof Error ? error.message : String(error),
+        message: uiErrorMessage('PROJECT_CONFIG_INVALID'),
       };
       return { config: defaultProjectConfig, configError, configured: false };
     }),
   ]);
 
   const deliveries: UiDeliveryView[] = [];
-  const invalid: InvalidDeliveryItem[] = [...listResult.invalid];
+  const invalid: InvalidDeliveryItem[] = [];
+  const updating: string[] = [];
+  for (const item of listResult.invalid) {
+    if (await mutationInProgress(root, item.id)) updating.push(item.id);
+    else invalid.push({ ...item, message: uiErrorMessage(item.code) });
+  }
   for (let offset = 0; offset < listResult.deliveries.length; offset += 4) {
     const batch = listResult.deliveries.slice(offset, offset + 4);
-    const views = await Promise.allSettled(batch.map((item) => buildDeliveryView(root, item.id, configResult.config)));
-    views.forEach((view, index) => {
-      if (view.status === 'fulfilled') {
-        deliveries.push(view.value);
-      } else {
-        const id = batch[index]!.id;
-        const error: unknown = view.reason;
-        invalid.push({
-          id,
-          path: posixRelativeDeliveryPath(id, 'delivery.yaml'),
-          code: error instanceof DomainError ? error.code : 'DELIVERY_READ_ERROR',
-          message: error instanceof Error ? error.message : String(error),
-        });
+    const views = await Promise.all(batch.map(async ({ id }) => {
+      const writing = await mutationInProgress(root, id);
+      try {
+        return { view: await buildDeliveryView(root, id, configResult.config, writing) };
+      } catch (error) {
+        if (writing || await mutationInProgress(root, id)) return { updating: id };
+        const code = error instanceof DomainError ? error.code : 'DELIVERY_READ_ERROR';
+        return { invalid: { id, path: posixRelativeDeliveryPath(id, 'delivery.yaml'), code, message: uiErrorMessage(code) } };
       }
-    });
+    }));
+    for (const view of views) {
+      if (view.view) deliveries.push(view.view);
+      else if (view.updating) updating.push(view.updating);
+      else if (view.invalid) invalid.push(view.invalid);
+    }
   }
 
   return {
@@ -892,6 +906,7 @@ export async function buildWorkspaceSnapshot(root: string): Promise<UiWorkspaceS
     ...(configResult.configError ? { configError: configResult.configError } : {}),
     deliveries,
     invalid,
+    updating: updating.sort(),
   };
 }
 
@@ -901,15 +916,13 @@ export async function readDeliveryMarkdownFile(
   relativePathInput: string,
 ): Promise<{ exists: boolean; path: string; content: string }> {
   const deliveryId = parseDeliveryId(deliveryIdInput);
-  const normalized = posix.normalize(relativePathInput.replace(/\\/g, '/'));
+  const path = relativePathInput.replace(/\\/g, '/');
+  const normalized = posix.normalize(path);
   const expectedPrefix = `sdd/deliveries/${deliveryId}/`;
 
-  if (
-    !normalized.startsWith(expectedPrefix) ||
-    normalized.includes('..') ||
-    !normalized.endsWith('.md')
-  ) {
-    throw new DomainError('PROJECT_PATH_UNSAFE', `Markdown preview path must stay inside ${expectedPrefix}: ${relativePathInput}`);
+  const segments = path.split('/');
+  if (!normalized.startsWith(expectedPrefix) || segments.includes('..') || !normalized.endsWith('.md') || normalized.includes('\0')) {
+    throw new DomainError('PROJECT_PATH_UNSAFE', 'Markdown preview path must stay inside the Delivery directory.');
   }
 
   const relativeSegments = normalized.split('/');
@@ -918,19 +931,25 @@ export async function readDeliveryMarkdownFile(
 
   try {
     const limit = 2 * 1024 * 1024;
-    const info = await lstat(absolutePath);
     const tooLarge = () => new DomainError('ARTIFACT_TOO_LARGE', 'Markdown preview is limited to 2 MiB.');
-    if (info.size > limit) throw tooLarge();
-    const file = await open(absolutePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const file = await open(absolutePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      const buffer = Buffer.alloc(limit + 1);
+      const info = await file.stat();
+      if (!info.isFile()) throw new DomainError('PROJECT_PATH_UNSAFE', 'Markdown preview requires a regular file.');
+      if (info.size > limit) throw tooLarge();
+      let buffer = Buffer.alloc(info.size + 1);
       let length = 0;
-      while (length < buffer.length) {
+      for (;;) {
         const { bytesRead } = await file.read(buffer, length, buffer.length - length, null);
         if (!bytesRead) break;
         length += bytesRead;
+        if (length > limit) throw tooLarge();
+        if (length === buffer.length) {
+          const grown = Buffer.alloc(Math.min(limit + 1, Math.max(length * 2, 4096)));
+          buffer.copy(grown);
+          buffer = grown;
+        }
       }
-      if (length > limit) throw tooLarge();
       return { exists: true, path: normalized, content: buffer.toString('utf8', 0, length) };
     } finally {
       await file.close();

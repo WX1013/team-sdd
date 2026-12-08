@@ -37,6 +37,16 @@ describe('Agent runtime write guard', () => {
     expect(isGovernedStatePath(root, 'src/app.ts')).toMatchObject({ blocked: false });
   });
 
+  it('blocks the pending mutation directory and its descendants in the guard hook', async () => {
+    const root = await createRoot();
+    const staging = 'sdd/deliveries/DLV-001/.workflow-mutation.pending-abc123';
+    expect(isGovernedStatePath(root, staging).blocked).toBe(true);
+    const blocked = await runCli(['guard-hook', '--path', staging + '/.workflow-mutation.lock/owner.json'], root);
+    expect(blocked.exitCode).toBe(2);
+    expect(blocked.stderr).toContain('GOVERNED_STATE_WRITE_BLOCKED');
+    expect(isGovernedStatePath(root, 'sdd/deliveries/DLV-001/specs/SP-001/.workflow-mutation.pending-notes.md').blocked).toBe(false);
+  });
+
   it('recognizes governed paths in a nested project and a separate worktree', async () => {
     const root = await createRoot();
     const nested = join(root, 'apps', 'api');

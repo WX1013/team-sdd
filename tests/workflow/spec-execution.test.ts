@@ -126,7 +126,7 @@ describe('Spec execution submission', () => {
     const service = createSddService({ root });
     await setupExecution(service, root, { secondSpec: true });
     const deliveryId = 'DLV-001';
-    const evidence = { tests: ['unit PASS'], build: 'npm run build PASS', staticChecks: ['npm run typecheck PASS'] };
+    const evidence = { tests: ['npm test: PASS'], build: 'npm run build: PASS', staticChecks: ['npm run typecheck: PASS'] };
     const specIds = ['SP-001', 'SP-002'] as const;
     for (const specId of specIds) {
       const directory = specDirectory(root, deliveryId, specId);
@@ -153,7 +153,7 @@ describe('Spec execution submission', () => {
 
     await expect(service.submitArtifact({ deliveryId: 'DLV-001', kind: 'plan', specId: 'SP-001' })).resolves.toMatchObject({ advanced: true, specState: 'CODE' });
     await writeFile(join(directory, 'check.md'), validCheck);
-    await expect(service.submitArtifact({ deliveryId: 'DLV-001', kind: 'check', specId: 'SP-001', evidence: { tests: ['unit PASS'], build: 'npm run build PASS', staticChecks: ['npm run typecheck PASS'] } })).resolves.toMatchObject({ advanced: true, specState: 'DONE', deliveryState: 'CHECK' });
+    await expect(service.submitArtifact({ deliveryId: 'DLV-001', kind: 'check', specId: 'SP-001', evidence: { tests: ['npm test: PASS'], build: 'npm run build: PASS', staticChecks: ['npm run typecheck: PASS'] } })).resolves.toMatchObject({ advanced: true, specState: 'DONE', deliveryState: 'CHECK' });
 
     await writeFile(join(root, 'sdd/deliveries/DLV-001/check.md'), '# Delivery Check\n\nRequirement Coverage: 100%');
        await expect(service.submitArtifact({ deliveryId: 'DLV-001', kind: 'check', evidence: { integration: ['integration PASS'], regression: ['regression PASS'], deliveryAcceptance: ['acceptance PASS'] } })).resolves.toMatchObject({ advanced: true, deliveryState: 'DONE' });
@@ -171,11 +171,14 @@ describe('Spec execution submission', () => {
     await expect(service.submitArtifact(request)).resolves.toMatchObject({ accepted: false, findings: expect.arrayContaining([expect.objectContaining({ code: 'CHECK_ARTIFACT_MISSING' })]) });
     await writeFile(join(directory, 'check.md'), validCheck);
 
-    await expect(service.submitArtifact({ deliveryId: 'DLV-001', kind: 'check', specId: 'SP-001', evidence: { tests: ['FAIL'], build: '  ', staticChecks: [''] } })).resolves.toMatchObject({
+    await expect(service.submitArtifact({ deliveryId: 'DLV-001', kind: 'check', specId: 'SP-001', evidence: { tests: ['npm test → 42 passed'], build: '<构建命令>: PASS', staticChecks: [''] } })).resolves.toMatchObject({
       accepted: false,
       advanced: false,
       specState: 'CODE',
-      findings: expect.arrayContaining([expect.objectContaining({ code: 'CHECK_TEST_EVIDENCE_MISSING' })]),
+      findings: expect.arrayContaining([expect.objectContaining({ code: 'CHECK_TEST_EVIDENCE_MISSING', message: expect.stringContaining('PASS'), nextStep: expect.stringContaining('npm test: PASS') }),
+        expect.objectContaining({ code: 'CHECK_BUILD_EVIDENCE_MISSING', message: expect.stringContaining('PASS') }),
+        expect.objectContaining({ code: 'CHECK_STATIC_EVIDENCE_MISSING', message: expect.stringContaining('PASS') }),
+      ]),
     });
 
     const failedCheck = (await service.events({ deliveryId: 'DLV-001' })).filter((event) => event.type === 'check.failed').at(-1);
@@ -234,7 +237,7 @@ describe('Spec execution submission', () => {
     await writeFile(join(directory, 'plan.md'), validPlan);
     await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'plan', specId: 'SP-001' });
     await writeFile(join(directory, 'check.md'), validCheck);
-    await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'check', specId: 'SP-001', evidence: { tests: ['unit PASS'], build: 'npm run build PASS', staticChecks: ['npm run typecheck PASS'] } });
+    await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'check', specId: 'SP-001', evidence: { tests: ['npm test: PASS'], build: 'npm run build: PASS', staticChecks: ['npm run typecheck: PASS'] } });
     await writeFile(join(root, 'sdd/deliveries/DLV-001/check.md'), '# Delivery Check\n\nRequirement Coverage: 100%');
     await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'check', evidence: { integration: ['integration PASS'], regression: ['regression PASS'], deliveryAcceptance: ['acceptance PASS'] } });
 

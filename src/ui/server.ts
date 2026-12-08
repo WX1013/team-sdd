@@ -1,9 +1,10 @@
 import { randomBytes } from 'node:crypto';
-import { watch, type FSWatcher } from 'node:fs';
+import { lstatSync, watch, type FSWatcher } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { DomainError } from '../domain/errors.js';
+import { uiErrorMessage } from './errors.js';
 import { renderUiHtml } from './frontend-html.js';
 import { buildWorkspaceSnapshot, readDeliveryMarkdownFile } from './read-model.js';
 
@@ -53,19 +54,7 @@ function sendHtml(res: ServerResponse): void {
   res.end(renderUiHtml(nonce));
 }
 
-function safeWatch(target: string, recursive: boolean, onChange: () => void): FSWatcher | null {
-  try {
-    const watcher = watch(target, { recursive }, () => {
-      onChange();
-    });
-    watcher.on('error', () => {
-      // Directory removed or platform watch limit; ignore safely so read-only UI stays alive.
-    });
-    return watcher;
-  } catch {
-    return null;
-  }
-}
+const snapshotMaxAgeMs = 5_000;
 
 export async function startUiServer(options: StartUiServerOptions): Promise<UiServerHandle> {
   const host = options.host ?? '127.0.0.1';
@@ -75,21 +64,27 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
   let allowedHosts = new Set<string>();
 
   const sseClients = new Set<ServerResponse>();
-  const watchers = new Map<string, FSWatcher>();
+  const watchers = new Map<string, { identity: string; watcher: FSWatcher }>();
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
   let pendingReason = 'fs-change';
   let snapshot: Awaited<ReturnType<typeof buildWorkspaceSnapshot>> | undefined;
-  let building: ReturnType<typeof buildWorkspaceSnapshot> | undefined;
+  let building: Promise<void> | undefined;
   let revision = 0;
+  let snapshotExpiresAt = 0;
 
   const getSnapshot = async () => {
-    while (!snapshot) {
-      const started = revision;
-      building ??= buildWorkspaceSnapshot(root).then((value) => {
-        if (started === revision) snapshot = value;
-        return value;
-      }).finally(() => { building = undefined; });
+    while (!snapshot || Date.now() >= snapshotExpiresAt) {
+      if (!building) {
+        syncWatchers();
+        const started = revision;
+        building = buildWorkspaceSnapshot(root).then((value) => {
+          if (started === revision) {
+            snapshot = value;
+            snapshotExpiresAt = Date.now() + snapshotMaxAgeMs;
+          }
+        }).finally(() => { building = undefined; });
+      }
       await building;
     }
     return snapshot;
@@ -130,9 +125,32 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
       { path: join(root, 'sdd', 'deliveries'), recursive: true },
     ];
     for (const target of targets) {
-      if (watchers.has(target.path)) continue;
-      const w = safeWatch(target.path, target.recursive, () => scheduleUpdate('fs-change'));
-      if (w) watchers.set(target.path, w);
+      const current = watchers.get(target.path);
+      let identity: string | undefined;
+      try {
+        const info = lstatSync(target.path, { bigint: true });
+        if (info.isDirectory()) identity = `${info.dev}:${info.ino}`;
+      } catch {
+        // The directory may be absent until the next checkout or write.
+      }
+      if (current && current.identity !== identity) {
+        watchers.delete(target.path);
+        current.watcher.close();
+      }
+      if (!identity || watchers.has(target.path)) continue;
+      try {
+        const watcher = watch(target.path, { recursive: target.recursive }, () => scheduleUpdate());
+        watchers.set(target.path, { identity, watcher });
+        watcher.on('close', () => {
+          if (watchers.get(target.path)?.watcher === watcher) watchers.delete(target.path);
+        });
+        watcher.on('error', () => {
+          if (watchers.get(target.path)?.watcher === watcher) watchers.delete(target.path);
+          watcher.close();
+        });
+      } catch {
+        // The next snapshot rebuild will retry unavailable watchers.
+      }
     }
   };
 
@@ -218,11 +236,11 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
         return;
       }
       if (error instanceof DomainError) {
-        sendJson(res, error.code === 'ARTIFACT_TOO_LARGE' ? 413 : 400, { code: error.code, error: error.message });
+        sendJson(res, error.code === 'ARTIFACT_TOO_LARGE' ? 413 : 400, { code: error.code, error: uiErrorMessage(error.code) });
         return;
       }
       if (error instanceof Error && error.message.startsWith('Invalid Delivery ID')) {
-        sendJson(res, 400, { code: 'INVALID_DELIVERY_ID', error: error.message });
+        sendJson(res, 400, { code: 'INVALID_DELIVERY_ID', error: uiErrorMessage('INVALID_DELIVERY_ID') });
         return;
       }
       console.error('Team SDD UI request failed:', error);
@@ -264,7 +282,8 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
   const actualPort = addr.port;
   const hostNames = ['127.0.0.1', 'localhost', '::1', ...(options.host ? [options.host] : [])];
   allowedHosts = new Set(hostNames.map((name) => authority(name.toLowerCase()) + ':' + actualPort));
-  const url = `http://${authority(host)}:${actualPort}`;
+  const urlHost = host === '0.0.0.0' ? '127.0.0.1' : host === '::' ? '::1' : host;
+  const url = `http://${authority(urlHost)}:${actualPort}`;
   syncWatchers();
 
   const close = async (): Promise<void> => {
@@ -275,7 +294,7 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
       debounceTimer = null;
     }
     clearInterval(heartbeatTimer);
-    for (const watcher of watchers.values()) {
+    for (const { watcher } of watchers.values()) {
       try {
         watcher.close();
       } catch {

@@ -82,7 +82,7 @@ function checkRelativeGovernedPath(normalizedRoot: string, normalizedTarget: str
     };
   }
 
-  if (/^sdd\/deliveries\/[^/]+\/\.(?:execution-selection|workflow-mutation)\.lock(?:\/.*)?$/i.test(rel)) {
+  if (/^sdd\/deliveries\/[^/]+\/\.(?:execution-selection\.lock|workflow-mutation(?:\.lock|\.pending-[^/]*))(?:\/.*)?$/i.test(rel)) {
     return {
       blocked: true,
       relativePath: rel,

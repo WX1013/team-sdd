@@ -44,6 +44,7 @@ export function renderUiHtml(nonce?: string): string {
             <h1 class="overview-heading">Delivery列表</h1>
             <input id="overview-search" class="search-input" type="text" placeholder="搜索 Delivery ID 或名称..." />
           </div>
+          <div id="overview-updating" class="invalid-banner hidden" role="status"></div>
           <div id="overview-invalid" class="invalid-banner hidden"></div>
           <div id="overview-kanban" class="kanban-grid"></div>
         </div>

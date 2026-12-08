@@ -72,7 +72,7 @@ function renderMcpSubmission(input: {
   specId?: string;
 }): string {
   if (input.kind === 'check' && input.specId) {
-    return `Call MCP tool sdd_submit_artifact with { root: "<project-root>", deliveryId: "${input.deliveryId}", kind: "check", specId: "${input.specId}", evidence: { tests: ["<测试证据>"], build: "<构建证据>", staticChecks: ["<静态检查证据>"] } }.`;
+    return `Call MCP tool sdd_submit_artifact with { root: "<project-root>", deliveryId: "${input.deliveryId}", kind: "check", specId: "${input.specId}", evidence: { tests: ["<测试命令>: PASS"], build: "<构建命令>: PASS", staticChecks: ["<静态检查命令>: PASS"] } }. Replace each placeholder with the command that actually passed.`;
   }
   if (input.kind === 'check') {
     return `Call MCP tool sdd_submit_artifact with { root: "<project-root>", deliveryId: "${input.deliveryId}", kind: "check", evidence: { integration: ["<结果：PASS 或 FAIL> <集成证据>"], regression: ["<结果：PASS 或 FAIL> <回归证据>"], deliveryAcceptance: ["<结果：PASS 或 FAIL> <交付验收证据>"] } }.`;
@@ -163,7 +163,7 @@ export function buildAgentContext(input: BuildAgentContextInput): AgentContext {
   } else if (choice.method === 'native' && (input.activity === 'CODE' || input.activity === 'CHECK') && activeSpec) {
     const submission = useMcp
       ? renderMcpSubmission({ kind: 'check', deliveryId: input.delivery.id, specId: activeSpec.id })
-      : `npx sdd submit ${input.delivery.id} check --spec ${activeSpec.id} --tests "<测试证据>" --build "<构建证据>" --static-check "<静态检查证据>"`;
+      : `npx sdd submit ${input.delivery.id} check --spec ${activeSpec.id} --tests "<测试命令>: PASS" --build "<构建命令>: PASS" --static-check "<静态检查命令>: PASS"\nReplace each placeholder with the command that actually passed.`;
     skillSections = ['', '## Artifact Template', renderArtifactTemplate({ kind: 'check', delivery: input.delivery, spec: activeSpec, specMarkdown: input.specMarkdown, checks: input.projectChecks }), '', '## Submission', submission];
   }
   const prompt = [

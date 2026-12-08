@@ -1,9 +1,9 @@
 import { applySpecMutationArtifacts, specMarkdownWithMetadata } from './spec-mutation-artifacts.js';
-import { clearExpiredWorkflowLock, expiredWorkflowLock, withWorkflowLock } from './mutation-lock.js';
+import { clearExpiredWorkflowLock, expiredWorkflowLock, listAbandonedWorkflowStaging, withWorkflowLock } from './mutation-lock.js';
 import { markWorkflowWrite, recoverWorkflowWrite } from './workflow-write.js';
 import { buildAgentContext } from '../runtime/agent-context.js';
 import { randomUUID } from 'node:crypto';
-import { access, lstat, mkdir, readdir, readFile } from 'node:fs/promises';
+import { access, lstat, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ArtifactStore, deliveryDirectory, sha256, specDirectory, type ArtifactKind } from '../artifacts/artifact-store.js';
 import { auditDelivery, auditRepository, findInterruptedWorkflowWrite } from '../audit/repository-audit.js';
@@ -404,7 +404,7 @@ export function createSddService({ root, nodeVersion = process.versions.node }: 
     return advanced;
   }
 
-  async function withDeliveryMutation<T>(id: DeliveryId, operation: () => Promise<T>, createDirectory = false): Promise<T> {
+  async function withDeliveryMutation<T>(id: DeliveryId, operation: (staging: string) => Promise<T>, createDirectory = false): Promise<T> {
     const directory = deliveryDirectory(root, id);
     await assertProjectPath(root, directory, 'directory');
     if (createDirectory) await mkdir(directory, { recursive: true });
@@ -742,9 +742,9 @@ export function createSddService({ root, nodeVersion = process.versions.node }: 
         }
         const evidence = input.evidence;
         const evidenceFindings: GateFinding[] = [];
-        if (!evidence?.tests?.length || !evidence.tests.every(hasPassingSpecEvidence)) evidenceFindings.push({ code: 'CHECK_TEST_EVIDENCE_MISSING', message: 'Check requires valid test evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide at least one non-blank, passing test evidence item.' });
-        if (!hasPassingSpecEvidence(evidence?.build)) evidenceFindings.push({ code: 'CHECK_BUILD_EVIDENCE_MISSING', message: 'Check requires valid build evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide non-blank, passing build evidence.' });
-        if (!evidence?.staticChecks?.length || !evidence.staticChecks.every(hasPassingSpecEvidence)) evidenceFindings.push({ code: 'CHECK_STATIC_EVIDENCE_MISSING', message: 'Check requires valid static-check evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide passing, non-blank static-check evidence.' });
+        if (!evidence?.tests?.length || !evidence.tests.every(hasPassingSpecEvidence)) evidenceFindings.push({ code: 'CHECK_TEST_EVIDENCE_MISSING', message: 'Check requires explicit PASS in all test evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Use "command: PASS" for each successful result, for example "npm test: PASS".' });
+        if (!hasPassingSpecEvidence(evidence?.build)) evidenceFindings.push({ code: 'CHECK_BUILD_EVIDENCE_MISSING', message: 'Check requires explicit PASS in all build evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide the build result in the form "command: PASS", for example "npm run build: PASS".' });
+        if (!evidence?.staticChecks?.length || !evidence.staticChecks.every(hasPassingSpecEvidence)) evidenceFindings.push({ code: 'CHECK_STATIC_EVIDENCE_MISSING', message: 'Check requires explicit PASS in all static-check evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Use "command: PASS" for each successful result, for example "npm run typecheck: PASS".' });
         if (reviewCapabilityFor(input.capabilities) === 'unsupported') evidenceFindings.push({ code: 'INDEPENDENT_REVIEW_UNAVAILABLE', message: 'The host explicitly reports no independent review subagent capability.', artifact: `${spec.id}/check.md`, nextStep: 'Use a host with independent subagent review support; self-review is not a substitute.' });
         const gate = checkSnapshot === undefined
           ? { ok: false as const, findings: [{ code: 'CHECK_ARTIFACT_MISSING', message: 'Check artifact is missing.', artifact: `${spec.id}/check.md`, nextStep: 'Create check.md with fresh verification evidence.' }] }
@@ -1064,13 +1064,27 @@ export function createSddService({ root, nodeVersion = process.versions.node }: 
         return { applied: apply, actions, findings };
       };
       const actions: string[] = [];
+      const collectStagingActions = async (activeStaging?: string) => {
+        for (const name of await listAbandonedWorkflowStaging(root, directory)) {
+          const staging = join(directory, name);
+          if (staging === activeStaging) continue;
+          if (activeStaging) await rm(staging, { recursive: true, force: true });
+          actions.push(`Remove abandoned workflow lock staging directory ${name}.`);
+        }
+      };
       if (!input.apply) {
-        if (await expiredWorkflowLock(root, lock)) actions.push('Clear the expired workflow lock.');
+        const expired = await expiredWorkflowLock(root, lock);
+        if (expired) actions.push('Clear the expired workflow lock.');
+        // A running mutation can have an empty staging directory reserved for release.
+        if (expired || !await pathExists(lock)) await collectStagingActions();
         return restore(actions, false);
       }
       await getDelivery(deliveryId);
       if (await clearExpiredWorkflowLock(root, lock)) actions.push('Clear the expired workflow lock.');
-      return withDeliveryMutation(deliveryId, () => restore(actions, true));
+      return withDeliveryMutation(deliveryId, async (activeStaging) => {
+        await collectStagingActions(activeStaging);
+        return restore(actions, true);
+      });
     },
 
     async getNext(input): Promise<NextResult> {

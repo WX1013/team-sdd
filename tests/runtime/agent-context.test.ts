@@ -106,7 +106,7 @@ describe('Agent Runtime', () => {
     expect(planContext.prompt).toContain('npx sdd submit DLV-001 plan --spec SP-001');
     expect(checkContext.prompt).toContain('## Artifact Template');
     expect(checkContext.prompt).toContain('## Independent Review');
-    expect(checkContext.prompt).toContain('npx sdd submit DLV-001 check --spec SP-001 --tests "<测试证据>" --build "<构建证据>" --static-check "<静态检查证据>"');
+    expect(checkContext.prompt).toContain('npx sdd submit DLV-001 check --spec SP-001 --tests "<测试命令>: PASS" --build "<构建命令>: PASS" --static-check "<静态检查命令>: PASS"');
     expect(deliveryCheckContext.prompt).toContain('## Artifact Template');
     expect(deliveryCheckContext.prompt).toContain('# Delivery Check');
     expect(deliveryCheckContext.prompt).toContain('npx sdd submit DLV-001 check');
@@ -155,7 +155,7 @@ describe('Agent Runtime', () => {
     expect(reqCtx.prompt).toContain('sdd_submit_artifact');
     expect(reqCtx.prompt).not.toContain('sdd submit DLV-001');
     expect(checkCtx.prompt).toContain('sdd_submit_artifact');
-    expect(checkCtx.prompt).toContain('evidence:');
+    expect(checkCtx.prompt).toContain('evidence: { tests: ["<测试命令>: PASS"], build: "<构建命令>: PASS", staticChecks: ["<静态检查命令>: PASS"] }');
     expect(checkCtx.prompt).not.toContain('sdd submit DLV-001');
   });
 

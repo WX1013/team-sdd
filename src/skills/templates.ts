@@ -14,7 +14,7 @@ export type ArtifactTemplateInput = {
   checks?: ProjectChecks;
 };
 
-const templatePlaceholderRegex = /\[\[SDD_TEMPLATE:[^\]]+\]\]|<(?:核验完成后|运行 |审查后填写|真实审查者|所审查的|本 Spec 的|真实宿主|审查完成后|阻塞问题数|修复后的|最后一次|ISO-8601|运行完成后|说明本 Spec|说明接口或|仅当 AC)[^>\n]*>/;
+const templatePlaceholderRegex = /\[\[SDD_TEMPLATE:[^\]]+\]\]|<(?:核验完成后|运行 |审查后填写|真实审查者|所审查的|本 Spec 的|真实宿主|审查完成后|阻塞问题数|修复后的|最后一次|ISO-8601|运行完成后|说明本 Spec|说明接口或|仅当 AC|测试命令|构建命令|静态检查命令)[^>\n]*>/;
 
 export function findUnfilledTemplatePlaceholder(markdown: string): string | undefined {
   return markdown.match(templatePlaceholderRegex)?.[0];

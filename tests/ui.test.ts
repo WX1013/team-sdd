@@ -37,6 +37,27 @@ describe('UI offline bundle', () => {
     expect(rendered).toContain('<code class="md-inline-code">PASS</code>');
   });
 
+  it('renders timestamps locally and preserves checkbox counts alongside heading-only Plans', () => {
+    const script = renderUiHtml().match(/<script>([\s\S]*?)<\/script>/)![1]!;
+    const time = script.slice(script.indexOf('  function formatLocalTime'), script.indexOf('\n  }', script.indexOf('  function formatLocalTime')) + 4);
+    const format = new Function(time + 'return formatLocalTime;')() as (value: string) => string;
+    const previous = process.env.TZ;
+    try {
+      process.env.TZ = 'Asia/Shanghai';
+      expect(format('2026-12-08T09:52:00.000Z')).toBe('2026-12-08 17:52 GMT+08:00');
+    } finally {
+      if (previous === undefined) delete process.env.TZ;
+      else process.env.TZ = previous;
+    }
+
+    const metricsSource = script.slice(script.indexOf('  function deliveryMetrics'), script.indexOf('  function deliveryStageSummary'));
+    const metrics = new Function(metricsSource + 'return deliveryMetrics;')() as (delivery: unknown) => { codeProgress: string };
+    expect(metrics({ requirement: {}, design: {}, deliveryCheck: {}, specs: [
+      { state: 'CODE', check: {}, plan: { tracksProgress: true, tasks: [{ state: 'done' }, { state: 'active' }] } },
+      { state: 'CODE', check: {}, plan: { tracksProgress: false, tasks: [{ state: 'active' }] } },
+    ] }).codeProgress).toBe('1/2 · 1 个任务，进行中');
+  });
+
   it('renders zero-CDN self-contained HTML with valid JS syntax', () => {
     const html = renderUiHtml();
     expect(html).toContain('<!DOCTYPE html>');
@@ -216,6 +237,29 @@ describe('UI read-model', () => {
     expect(snapshot.deliveries[0]?.markdownFiles.find((file) => file.name === 'design.md')?.statusText).toBe('路径不安全');
   });
 
+  it('reports unreadable locked Deliveries as updating and keeps diagnostics free of absolute paths', async () => {
+    const root = await makeTempWorkspace();
+    const service = createSddService({ root });
+    await service.init({ checksPreset: 'node' });
+    const first = await service.createDelivery({ title: 'Unreadable metadata', type: 'FEATURE_CHANGE' });
+    const second = await service.createDelivery({ title: 'Unreadable event log', type: 'FEATURE_CHANGE' });
+    const deliveries = join(root, 'sdd/deliveries');
+    await mkdir(join(deliveries, first.deliveryId, '.workflow-mutation.lock'));
+    await mkdir(join(deliveries, second.deliveryId, '.workflow-mutation.lock'));
+    await rm(join(deliveries, first.deliveryId, 'delivery.yaml'));
+    await writeFile(join(root, '.sdd/events', second.deliveryId + '.jsonl'), '{');
+    const config = join(root, '.sdd/config.yaml');
+    await rm(config);
+    await symlink(join(root, 'private-config.yaml'), config);
+    await symlink(join(root, 'private-delivery'), join(deliveries, 'DLV-999'));
+
+    const snapshot = await buildWorkspaceSnapshot(root);
+    expect(snapshot.updating).toEqual([first.deliveryId, second.deliveryId]);
+    expect(snapshot.invalid).toEqual([expect.objectContaining({ id: 'DLV-999', code: 'PROJECT_PATH_UNSAFE' })]);
+    expect(snapshot.configError).toMatchObject({ code: 'PROJECT_CONFIG_INVALID' });
+    expect(JSON.stringify(snapshot)).not.toContain(root);
+  });
+
   it('shows event details in reverse log order when timestamps tie', async () => {
     const root = await makeTempWorkspace();
     const service = createSddService({ root });
@@ -239,7 +283,23 @@ describe('UI read-model', () => {
       'SP-001 PLAN → CODE', 'SP-001 READY → PLAN', '拆分 Spec Pack SP-001 · Runtime',
     ]);
     expect(delivery.updatedBy).toBe('last');
-    expect(delivery.updatedAt).toBe('2099-01-15 00:00 UTC');
+    expect(delivery.updatedAt).toBe(identity.occurredAt);
+  });
+
+  it('sizes the Markdown preview buffer to the file', async () => {
+    const root = await makeTempWorkspace();
+    const { deliveryId } = await createSddService({ root }).createDelivery({ title: 'Preview', type: 'FEATURE_CHANGE' });
+    const path = 'sdd/deliveries/' + deliveryId + '/requirement.md';
+    const content = '# Small';
+    await writeFile(join(root, path), content);
+    const alloc = vi.spyOn(Buffer, 'alloc');
+    try {
+      await expect(readDeliveryMarkdownFile(root, deliveryId, path)).resolves.toMatchObject({ content });
+      expect(alloc).toHaveBeenCalledWith(Buffer.byteLength(content) + 1);
+      expect(alloc).not.toHaveBeenCalledWith(2 * 1024 * 1024 + 1);
+    } finally {
+      alloc.mockRestore();
+    }
   });
 
   it('reads delivery markdown safely and rejects traversal, non-md, cross-delivery, and symlink paths', async () => {
@@ -324,6 +384,13 @@ describe('UI local HTTP & SSE server', () => {
       const oversized = await fetch(handle.url + '/api/deliveries/' + deliveryId + '/markdown?path=' + path);
       expect(await oversized.json()).toMatchObject({ code: 'ARTIFACT_TOO_LARGE' });
       expect((await fetch(handle.url + '/api/deliveries/%E0%A4%A/markdown')).status).toBe(400);
+      await rm(join(root, path));
+      await symlink(join(root, '.sdd/private.md'), join(root, path));
+      const unsafe = await fetch(handle.url + '/api/deliveries/' + deliveryId + '/markdown?path=' + path);
+      expect(unsafe.status).toBe(400);
+      const unsafeBody = await unsafe.text();
+      expect(unsafeBody).toContain('PROJECT_PATH_UNSAFE');
+      expect(unsafeBody).not.toContain(root);
       const failed = await fetch(handle.url + '/api/snapshot');
       expect(failed.status).toBe(500);
       const body = await failed.text();
@@ -360,6 +427,26 @@ describe('UI local HTTP & SSE server', () => {
       expect(build).toHaveBeenCalledTimes(2);
     } finally {
       abort.abort();
+      build.mockRestore();
+      await handle.close();
+    }
+  });
+
+  it('rebuilds an expired snapshot even when no change event arrives', async () => {
+    const handle = await startUiServer({ root: await makeTempWorkspace(), port: 0 });
+    const now = vi.spyOn(Date, 'now');
+    const build = vi.spyOn(readModel, 'buildWorkspaceSnapshot');
+    try {
+      const read = () => fetch(handle.url + '/api/snapshot').then((res) => res.json());
+      const first = await read();
+      build.mockResolvedValueOnce({ ...first, workspace: { ...first.workspace, name: 'Updated workspace' } });
+      now.mockReturnValue(Date.now() + 6_000);
+      const [left, right] = await Promise.all([read(), read()]);
+      expect(left.workspace.name).toBe('Updated workspace');
+      expect(left).toEqual(right);
+      expect(build).toHaveBeenCalledTimes(2);
+    } finally {
+      now.mockRestore();
       build.mockRestore();
       await handle.close();
     }
