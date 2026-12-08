@@ -183,7 +183,9 @@ describe('project Agent installer', () => {
       permissions?: { allow?: string[] };
       hooks?: { PreToolUse?: Array<{ matcher?: string; hooks?: Array<{ type?: string; command?: string }> }> };
     };
-    expect(settings.permissions).toEqual({ allow: ['Read'] });
+    expect(settings.permissions).toEqual({
+      allow: ['Read'], ask: ['mcp__team-sdd__sdd_approve', 'mcp__team-sdd__sdd_decide_design'],
+    });
     expect(settings.hooks?.PreToolUse).toHaveLength(2);
     expect(settings.hooks?.PreToolUse).toEqual(expect.arrayContaining([
       expect.objectContaining({ matcher: 'Bash' }),
@@ -195,6 +197,22 @@ describe('project Agent installer', () => {
         })],
       }),
     ]));
+  });
+
+  it.each(['claude', 'codebuddy'] as const)('removes only the approval rules the installer added for %s', async (agent) => {
+    const root = await createRoot();
+    const installer = createProjectAgentInstaller();
+    const path = join(root, `.${agent}/settings.json`);
+    await mkdir(join(root, `.${agent}`));
+    const existing = { allow: ['Read'], deny: ['WebFetch'], ask: ['Edit', 'mcp__team-sdd__sdd_approve'] };
+    await writeFile(path, JSON.stringify({ permissions: existing }));
+    await installer.sync({ root, agents: [agent] });
+    const synced = await readFile(path, 'utf8');
+    expect(JSON.parse(synced).permissions.ask).toEqual([...existing.ask, 'mcp__team-sdd__sdd_decide_design']);
+    await installer.sync({ root, agents: [agent] });
+    expect(await readFile(path, 'utf8')).toBe(synced);
+    await installer.remove({ root, agents: [agent] });
+    expect(JSON.parse(await readFile(path, 'utf8')).permissions).toEqual(existing);
   });
 
   it('migrates the exact managed legacy Claude Hook while retaining adjacent user hooks', async () => {

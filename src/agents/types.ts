@@ -1,3 +1,5 @@
+import type { ApprovalAskHost, ApprovalAskRule } from './approval-permissions.js';
+
 export const agentNames = ['claude', 'codex', 'codebuddy', 'cursor'] as const;
 export const domainSkillNames = ['zbp-aio-integration', 'zbp-message-integration'] as const;
 
@@ -9,6 +11,7 @@ export type DomainSkillSelection = readonly DomainSkillName[];
 export type ManagedConfigEntries = {
   mcp?: boolean;
   cursorMcp?: boolean;
+  approvalAsk?: Partial<Record<ApprovalAskHost, ApprovalAskRule[]>>;
   claudeGuardHook?: boolean;
   claudeGuardHookPortable?: boolean;
   codexMarketplace?: boolean;

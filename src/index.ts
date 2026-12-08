@@ -1,4 +1,4 @@
-export { parseDeliveryId } from './domain/types.js';
+export { approvalConfirmations, confirmationStrength, parseDeliveryId } from './domain/types.js';
 export { auditDelivery, auditRepository } from './audit/repository-audit.js';
 export { transitionDelivery, transitionSpec } from './domain/transitions.js';
 export { DomainError } from './domain/errors.js';
@@ -24,7 +24,7 @@ export { technicalDesignSkill } from './skills/technical-design.js';
 export { specSplitSkill } from './skills/spec-split.js';
 export { buildWorkspaceSnapshot, openUrlInBrowser, readDeliveryMarkdownFile, renderUiHtml, startUiServer } from './ui/index.js';
 export type { StartUiServerOptions, UiApprovalView, UiBlockerView, UiCheckItemState, UiDeliveryView, UiEventView, UiMarkdownFileEntry, UiNodeStatus, UiPlanTaskView, UiServerHandle, UiSimpleStatusKey, UiSpecView, UiWorkspaceSnapshot } from './ui/index.js';
-export type { CreateDeliveryInput, CreateDeliveryResult, CreateSpecPackInput, DeliveryListItem, DoctorResult, InitInput, InitResult, InspectionResult, InvalidDeliveryItem, ListDeliveriesResult, RepairResult, SddService, SelectExecutionInput, SubmissionResult, SubmitArtifactInput } from './workflow/service.js';
+export type { ApprovalPreview, ApprovalRef, ApproveInput, DecideDesignInput, CreateDeliveryInput, CreateDeliveryResult, CreateSpecPackInput, DeliveryListItem, DoctorResult, InitInput, InitResult, InspectionResult, InvalidDeliveryItem, ListDeliveriesResult, RepairResult, SddService, SelectExecutionInput, SubmissionResult, SubmitArtifactInput } from './workflow/service.js';
 export type { AuditFinding, AuditResult, VerifyMode } from './audit/types.js';
 export type { CheckPreset, InitializedChecks, ProjectChecks, ProjectConfig, ProjectExecutionStrategy } from './config/project-config.js';
 export type { AgentContext } from './runtime/agent-context.js';
@@ -39,6 +39,8 @@ export type {
   ExecutionMethod,
   ExecutionDelegation,
   Approval,
+  ApprovalConfirmation,
+  ConfirmationStrength,
   DeliveryId,
   DeliveryMetadata,
   DeliveryState,

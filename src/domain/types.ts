@@ -36,12 +36,32 @@ export type SpecState = 'READY' | 'PLAN' | 'CODE' | 'CHECK' | 'DONE';
 
 export type ApprovalArtifact = 'requirement' | 'design' | 'spec';
 
+export const approvalConfirmations = ['elicitation', 'cli-tty', 'host-permission', 'cli-non-tty'] as const;
+export type ApprovalConfirmation = (typeof approvalConfirmations)[number];
+export const confirmationStrengths = ['weak', 'medium', 'strong'] as const;
+export type ConfirmationStrength = (typeof confirmationStrengths)[number];
+
+export function confirmationStrength(value: ApprovalConfirmation): ConfirmationStrength {
+  const strengths = {
+    elicitation: 'strong',
+    'cli-tty': 'strong',
+    'host-permission': 'medium',
+    'cli-non-tty': 'weak',
+  } as const satisfies Record<ApprovalConfirmation, ConfirmationStrength>;
+  return strengths[value];
+}
+
+export function meetsMinimumConfirmation(value: ApprovalConfirmation, minimum: ConfirmationStrength): boolean {
+  return confirmationStrengths.indexOf(confirmationStrength(value)) >= confirmationStrengths.indexOf(minimum);
+}
+
 export type Approval = {
   artifact: ApprovalArtifact;
   hash: `sha256:${string}`;
   actorType: 'human';
   approvedBy: string;
   approvedAt: string;
+  confirmation?: ApprovalConfirmation;
 };
 
 export type SpecSummary = {
@@ -59,7 +79,7 @@ export type DeliveryMetadata = {
   title: string;
   type: DeliveryType;
   state: DeliveryState;
-  design?: { required: boolean; reason: string };
+  design?: { required: boolean; reason: string; confirmation?: ApprovalConfirmation; approvedBy?: string };
   execution?: DeliveryExecution;
   approvals: Partial<Record<ApprovalArtifact, Approval>>;
   specs: SpecSummary[];

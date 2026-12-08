@@ -912,48 +912,47 @@ Check Human Approval
 
 # 26. Approval 安全模型
 
-Human Approval 必须绑定 Artifact Hash。
+Requirement、Design 和整组 Spec 的 Human Approval 绑定 SHA-256。Core 先提供含路径、hash 和现有审批状态的只读预览，确认后在 Delivery 写锁内重新计算 hash。在表单或终端预览后发现变更时返回 `APPROVAL_HASH_CHANGED`。审批完成后继续修改产物时，原审批会失效。
 
-例如：
+Agent 在用户表达批准意图后发起 MCP 请求。支持表单时，宿主直接收集批准或拒绝以及审批人。Design 决定表单同时确认是否需要设计及理由。审批人建议值来自用户提供的姓名或项目的 Git 用户名，最终以表单为准。用户拒绝、取消或表单超时时，Core 不写入元数据与事件。服务端表单时限为 10 分钟，超时返回 `APPROVAL_CONFIRMATION_TIMEOUT`。
+
+| `confirmation` | 强度 | 行为 |
+|---|---|---|
+| `elicitation` | strong | 宿主经 MCP 表单提交确认 |
+| `cli-tty` | strong | CLI 中核对预览并输入 hash 前 6 位 |
+| `host-permission` | medium | 无表单时依赖配置了项目询问规则的 Claude Code，调用参数必须提供审批人 |
+| `cli-non-tty` | weak | 非交互 CLI 显式传入 `--yes` |
+
+交互式 Design 决定所展示的 hash 根据决定内容计算。制品审批使用工件或整组 Spec 的 hash。审批人可通过 CLI 的 `--by` 覆盖 Git 用户名。
+
+`host-permission` 只对已识别的 Claude Code 开放。服务端校验目标仓库属于当前会话项目，且项目配置含两个审批工具的 `permissions.ask`。其余无表单宿主使用交互终端完成审批。由宿主负责执行询问策略。工具调用协议本身无法向服务端证明用户看到或确认了权限提示。Core 在权限询问通过后才取得预览。项目可以通过 `.sdd/config.yaml` 要求更高的强度。
+
+```yaml
+approval:
+  minimumConfirmation: strong
+```
+
+允许值为 `strong`、`medium`、`weak`，默认 `medium`。非交互审批仅在项目显式配置 `weak` 后可用。Core 会拒绝低于门槛的新审批和 Design 决定。CI 会检查进行中交付的工件审批，以及仍处于 Requirement 阶段的 Design 决定。已完成的交付、已锁定的 Design 决定与缺少 `confirmation` 的历史记录仍适用既有的 hash 和事件规则。
+
+`delivery.yaml` 使用以下字段记录确认。
 
 ```yaml
 approvals:
-
   requirement:
-    hash: sha256:xxx
-    actor_type: human
-    approved_by: wangxin
-
-  design:
-    hash: sha256:yyy
-    actor_type: human
-    approved_by: architect-a
-
-  spec:
-    hash: sha256:zzz
-    actor_type: human
-    approved_by: wangxin
+    artifact: requirement
+    hash: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    actorType: human
+    approvedBy: wangxin
+    approvedAt: '2026-12-08T08:00:00.000Z'
+    confirmation: elicitation
+design:
+  required: true
+  reason: 涉及公共 API 变更
+  approvedBy: architect-a
+  confirmation: cli-tty
 ```
 
-如果审批后文件发生改变：
-
-```text
-Old Hash != New Hash
-```
-
-审批立即失效。
-
-Agent 可以：
-
-```text
-recommend approval
-```
-
-但不能：
-
-```text
-approve
-```
+Event Log 同步记录 `confirmation`。审计比较元数据与最新对应事件。CLI `inspect` 和 UI 展示已记录的确认方式。
 
 ---
 

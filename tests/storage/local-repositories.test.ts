@@ -35,6 +35,27 @@ describe('local repositories', () => {
     await expect(repository.read('DLV-001')).resolves.toEqual(delivery);
   });
 
+  it.each([undefined, 'elicitation'] as const)('round-trips approvals with confirmation %s', async (confirmation) => {
+    const repository = new LocalDeliveryRepository(await createRoot());
+    const metadata: DeliveryMetadata = {
+      ...delivery,
+      design: { required: true, reason: 'Reviewed', ...(confirmation && { confirmation, approvedBy: 'Reviewer' }) },
+      approvals: { requirement: {
+        artifact: 'requirement', actorType: 'human', hash: `sha256:${'a'.repeat(64)}`,
+        approvedBy: 'Reviewer', approvedAt: '2026-08-11T00:00:00.000Z', ...(confirmation && { confirmation }),
+      } },
+    };
+    await repository.save(metadata);
+    await expect(repository.read(delivery.id)).resolves.toEqual(metadata);
+  });
+
+  it('rejects an unknown confirmation method', async () => {
+    const repository = new LocalDeliveryRepository(await createRoot());
+    await expect(repository.save({
+      ...delivery, design: { required: true, reason: 'Reviewed', confirmation: 'agent' as never },
+    })).rejects.toMatchObject({ code: 'INVALID_DELIVERY_METADATA' });
+  });
+
   it('appends rather than overwrites JSONL workflow events', async () => {
     const root = await createRoot();
     const events = new LocalEventRepository(root);

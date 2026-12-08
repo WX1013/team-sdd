@@ -29,7 +29,7 @@ describe('Delivery artifact submission', () => {
     const service = createSddService({ root });
     await service.createDelivery({ id: 'DLV-001', title: 'Records', type: 'APPLICATION_INIT' });
     await writeValidRequirement(root);
-    await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
 
     await expect(service.submitArtifact({ deliveryId: 'DLV-001', kind: 'requirement' })).resolves.toMatchObject({
       accepted: true,
@@ -49,7 +49,7 @@ describe('Delivery artifact submission', () => {
     const service = createSddService({ root });
     await service.createDelivery({ id: 'DLV-001', title: 'Records', type: 'APPLICATION_INIT' });
     await writeValidRequirement(root);
-    await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
 
     await service.getNext({ deliveryId: 'DLV-001' });
 

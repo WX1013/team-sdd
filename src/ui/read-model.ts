@@ -13,6 +13,7 @@ import { DomainError } from '../domain/errors.js';
 import {
   parseDeliveryId,
   type Approval,
+  type ApprovalConfirmation,
   type DeliveryId,
   type DeliveryMetadata,
   type DeliveryState,
@@ -45,6 +46,7 @@ export type UiApprovalView = {
   by: string;
   hash: string;
   at: string;
+  confirmation: ApprovalConfirmation | null;
 };
 
 export type UiBlockerView = {
@@ -144,6 +146,7 @@ export type UiDeliveryView = {
     by: string;
     reason: string;
     at: string;
+    confirmation: ApprovalConfirmation | null;
   } | null;
   design: {
     title: string;
@@ -160,6 +163,7 @@ export type UiDeliveryView = {
     blockers: UiBlockerView[];
   };
   specs: UiSpecView[];
+  specApproval: UiApprovalView | null;
   deliveryCheck: {
     path: string;
     exists: boolean;
@@ -329,19 +333,26 @@ function summarizeEvent(event: WorkflowEvent): UiEventView {
   const actor = String(meta.approvedBy ?? meta.selectedBy ?? meta.actor ?? 'core-engine');
   let detail = '';
   let tone: UiEventView['tone'] = 'primary';
+  const confirmation = typeof meta.confirmation === 'string' ? ` · ${meta.confirmation}` : '';
+  const weakerConfirmation = meta.confirmation === 'host-permission' || meta.confirmation === 'cli-non-tty';
 
   switch (event.type) {
     case 'delivery.created':
       detail = `创建交付 ${event.deliveryId}`;
       tone = 'primary';
       break;
-    case 'artifact.approved':
-      detail = `批准 ${String(meta.artifact ?? '产物')} · ${shortHash(String(meta.hash ?? ''))}`;
-      tone = 'success';
+    case 'requirement.approved':
+    case 'design.approved':
+    case 'spec.approved': {
+      const label = { 'requirement.approved': '需求', 'design.approved': '技术设计', 'spec.approved': '整组 Spec' }[event.type];
+      detail = `批准 ${label} · ${shortHash(String(meta.hash ?? ''))}${confirmation}`;
+      tone = weakerConfirmation ? 'warning' : 'success';
       break;
+    }
     case 'design.decided':
       detail = meta.required ? `需要技术设计：${String(meta.reason ?? '')}` : `豁免技术设计：${String(meta.reason ?? '')}`;
-      tone = 'primary';
+      detail += confirmation;
+      tone = weakerConfirmation ? 'warning' : 'primary';
       break;
     case 'execution.selected':
       detail = `选择执行方式：${String(meta.method ?? '')} (${String(meta.delegation ?? '')})`;
@@ -386,6 +397,7 @@ function toApprovalView(approval: Approval | undefined, isCurrent: boolean): UiA
     by: approval.approvedBy,
     hash: shortHash(approval.hash),
     at: formatTimestamp(approval.approvedAt),
+    confirmation: approval.confirmation ?? null,
   };
 }
 
@@ -456,11 +468,12 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
           ? '草稿编写中'
           : '尚未创建';
 
-  const designDecisionEvent = sortedEvents.find((ev) => ev.type === 'design.decided');
+  const designDecisionEvent = rawEvents.filter((ev) => ev.type === 'design.decided').at(-1);
   const designDecision = delivery.design
     ? {
         required: delivery.design.required,
-        by: String(designDecisionEvent?.metadata?.approvedBy ?? '架构师'),
+        by: delivery.design.approvedBy ?? String(designDecisionEvent?.metadata?.approvedBy ?? '尚未记录'),
+        confirmation: delivery.design.confirmation ?? null,
         reason: delivery.design.reason,
         at: formatTimestamp(designDecisionEvent?.occurredAt ?? deliveryYamlFile.mtime),
       }
@@ -698,6 +711,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
     },
   ];
 
+  const specApproval = toApprovalView(delivery.approvals.spec, approvalsCurrent.spec);
   for (const sp of specViews) {
     const groupLabel = `${sp.id} · ${sp.title}`;
     const spStatus: UiNodeStatus = sp.state === 'DONE' ? 'done' : sp.state === 'CODE' || sp.state === 'PLAN' || sp.state === 'CHECK' ? 'active' : 'pending';
@@ -789,6 +803,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
       blockers: designBlockers,
     },
     specs: specViews,
+    specApproval,
     deliveryCheck: {
       path: posixRelativeDeliveryPath(deliveryId, 'check.md'),
       exists: delCheckFile.exists,

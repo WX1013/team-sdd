@@ -4,8 +4,10 @@ import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
 import { z } from 'zod';
 import { DomainError } from '../domain/errors.js';
-import { executionDelegations, executionMethods, type ExecutionDelegation, type ExecutionMethod } from '../domain/types.js';
+import { confirmationStrengths, type ConfirmationStrength, executionDelegations, executionMethods, type ExecutionDelegation, type ExecutionMethod } from '../domain/types.js';
 import { defaultLogicalSkillRoutes, selectableLogicalSkillSkills, skillProviders, type LogicalSkillRouteOverrides } from '../runtime/skill-routes.js';
+
+export const defaultMinimumConfirmation: ConfirmationStrength = 'medium';
 
 export const checkPresetNames = ['node', 'maven', 'gradle', 'go', 'python', 'dotnet'] as const;
 export type CheckPreset = (typeof checkPresetNames)[number];
@@ -98,6 +100,7 @@ export type ProjectExecutionStrategy = ExecutionDelegation;
 export type ProjectConfig = {
   version: 1;
   execution: { method: ExecutionMethod; delegation: ExecutionDelegation };
+  approval?: { minimumConfirmation: ConfirmationStrength };
   logicalSkills?: LogicalSkillRouteOverrides;
   checks: ProjectChecks;
 };
@@ -173,6 +176,7 @@ const checksSchema = z.object({
 const rawProjectConfigSchema = z.object({
   version: z.literal(1),
   execution: executionSchema,
+  approval: z.object({ minimumConfirmation: z.enum(confirmationStrengths) }).strict().optional(),
   logicalSkills: logicalSkillsSchema.optional(),
   checks: checksSchema,
 }).strict();

@@ -65,6 +65,14 @@ export const UI_JS: string = `
   };
 
   var toastTimer = null;
+  function confirmationLabel(value) {
+    return value || '历史审批（未记录确认方式）';
+  }
+
+  function weakerConfirmation(value) {
+    return value === 'host-permission' || value === 'cli-non-tty';
+  }
+
   function showToast(msg) {
     els.toast.textContent = msg;
     els.toast.classList.remove('hidden');
@@ -571,6 +579,7 @@ export const UI_JS: string = `
         updatedAt: d.designDecision.at,
         updatedBy: d.designDecision.by,
         summary: d.designDecision.reason,
+        decisionConfirmation: d.designDecision.confirmation,
         chips: [deliveryTypeLabel(d.type), 'required=' + d.designDecision.required],
         blockers: [],
         markdown: '# 人工设计决定\\n\\n- 是否需要设计：' + BACKTICK + d.designDecision.required + BACKTICK + '\\n- 决定人：' + d.designDecision.by + '（' + d.designDecision.at + '）\\n- 理由：' + d.designDecision.reason,
@@ -824,6 +833,13 @@ export const UI_JS: string = `
       '<span class="hud-stat">需求 <strong class="mono">' + d.requirement.reqs.length + '</strong></span>' +
       '<span class="hud-stat">设计 <strong>' + escapeHtml(d.design.statusText) + '</strong></span>' +
       '<span class="hud-stat">Spec <strong class="mono">' + m.doneSpecs + '/' + m.totalSpecs + '</strong></span>' +
+      (d.specApproval
+        ? '<span class="pill ' + (!d.specApproval.valid || weakerConfirmation(d.specApproval.confirmation) ? 'tint-warning' : 'tint-success') + '">' +
+          (d.specApproval.valid ? '整组 Spec 已审批' : '整组 Spec 审批已失效') +
+          ' · ' + escapeHtml(d.specApproval.by) +
+          ' · ' + escapeHtml(d.specApproval.hash) +
+          ' · ' + escapeHtml(confirmationLabel(d.specApproval.confirmation)) + '</span>'
+        : '') +
       '<span class="hud-stat">编码 <strong class="mono">' + m.doneTasks + '/' + m.totalTasks + '</strong></span>' +
       '<span class="hud-stat">检查 <strong class="mono">' + m.passedChecks + '/' + m.totalSpecs + '</strong></span>' +
       '<span class="pill ' + (m.blockers.length ? 'tint-warning' : 'tint-success') + '">' +
@@ -1195,7 +1211,13 @@ export const UI_JS: string = `
         ? '<span class="mono">' + escapeHtml(node.approval.hash) + '</span>'
         : '<span class="mono" style="color:var(--muted);">—</span>';
 
-      var updateMetaHtml = (node.updatedAt || node.updatedBy || showApprovalFields)
+      var confirmation = node.approval ? node.approval.confirmation : node.decisionConfirmation;
+      var confirmationHtml = (node.approval || node.id === 'decision')
+        ? '<div class="kv-row"><span class="kv-key">' + (node.id === 'decision' ? '确认方式' : '审批方式') + '</span><span class="kv-val"' +
+          (weakerConfirmation(confirmation) ? ' style="color:var(--warning);"' : '') + '>' + escapeHtml(confirmationLabel(confirmation)) + '</span></div>'
+        : '';
+
+      var updateMetaHtml = (node.updatedAt || node.updatedBy || showApprovalFields || confirmationHtml)
         ? '<div class="drawer-section"><div class="drawer-section-title">' + (showApprovalFields ? '更新与审批信息' : '更新信息') + '</div><div class="kv-list">' +
           '<div class="kv-row"><span class="kv-key">更新时间</span><span class="kv-val mono">' + escapeHtml(node.updatedAt || '—') + '</span></div>' +
           '<div class="kv-row"><span class="kv-key">更新人</span><span class="kv-val">' + escapeHtml(node.updatedBy || '—') + '</span></div>' +
@@ -1203,7 +1225,7 @@ export const UI_JS: string = `
             ? '<div class="kv-row"><span class="kv-key">审批人</span><span class="kv-val">' + approverHtml + '</span></div>' +
               '<div class="kv-row"><span class="kv-key">审批 hash</span><span class="kv-val">' + approvalHashHtml + '</span></div>'
             : '') +
-          '</div></div>'
+          confirmationHtml + '</div></div>'
         : '';
 
       var blockersHtml = (node.blockers && node.blockers.length)
@@ -1367,7 +1389,9 @@ export const UI_JS: string = `
 
     var apprEl = document.getElementById('docs-active-approval');
     if (activeFile.approval) {
-      apprEl.textContent = (activeFile.approval.valid ? '✓ ' : '⚠ ') + activeFile.approval.by + ' · ' + activeFile.approval.hash;
+      apprEl.textContent = (activeFile.approval.valid ? '✓ ' : '⚠ ') + activeFile.approval.by + ' · ' + activeFile.approval.hash +
+        ' · ' + confirmationLabel(activeFile.approval.confirmation);
+      apprEl.style.color = weakerConfirmation(activeFile.approval.confirmation) ? 'var(--warning)' : '';
       apprEl.classList.remove('hidden');
     } else {
       apprEl.classList.add('hidden');

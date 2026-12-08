@@ -5,6 +5,8 @@ import { createSddService } from '../workflow/service.js';
 import { DomainError } from '../domain/errors.js';
 import { executionMethods, executionDelegations, designImpacts, parseDeliveryId, parseSpecId } from '../domain/types.js';
 import { renderArtifactTemplate } from '../skills/registry.js';
+import { gitUserName } from '../integrations/git-identity.js';
+import type { HumanConfirmer, HumanConfirmationResult } from './confirmation.js';
 import { toolError, type ToolResult } from './types.js';
 
 const rootSchema = z.string().refine(isAbsolute, 'root must be an absolute path');
@@ -23,7 +25,7 @@ export const verifyInputSchema = deliveryInputSchema;
 export const inspectInputSchema = deliveryInputSchema;
 export const doctorInputSchema = rootOnlyInputSchema;
 export const listInputSchema = rootOnlyInputSchema;
-export const approveInputSchema = deliveryInputSchema.extend({ artifact: z.enum(['requirement', 'design', 'spec']), approvedBy: z.string().trim().min(1) }).strict();
+export const approveInputSchema = deliveryInputSchema.extend({ artifact: z.enum(['requirement', 'design', 'spec']), approvedBy: z.string().trim().min(1).optional() }).strict();
 export const newInputSchema = z.object({
   root: rootSchema,
   id: deliveryIdSchema.optional(),
@@ -59,7 +61,7 @@ export const assessDesignInputSchema = deliveryInputSchema.extend({
   impacts: z.array(z.enum(designImpacts)), reason: z.string().min(1),
 }).strict();
 export const decideDesignInputSchema = deliveryInputSchema.extend({
-  required: z.boolean(), reason: z.string().min(1), approvedBy: z.string().trim().min(1),
+  required: z.boolean(), reason: z.string().min(1), approvedBy: z.string().trim().min(1).optional(),
 }).strict();
 
 function parse<T>(schema: z.ZodType<T>, input: unknown): T | ToolResult<never> {
@@ -67,7 +69,23 @@ function parse<T>(schema: z.ZodType<T>, input: unknown): T | ToolResult<never> {
   return result.success ? result.data : { ok: false, error: { code: 'INVALID_TOOL_INPUT', message: result.error.issues.map((issue) => issue.message).join('; ') } };
 }
 
-export function createToolHandlers() {
+function resolveConfirmation(result: HumanConfirmationResult, suppliedApprover?: string) {
+  if (result.status === 'confirmed') {
+    return { confirmation: result.confirmation, approvedBy: result.approvedBy };
+  }
+  if (result.status === 'unsupported') {
+    throw new DomainError('APPROVAL_CONFIRMATION_UNAVAILABLE', 'This host cannot provide a supported approval confirmation. Ask the approver to use an interactive terminal with sdd approve or sdd design decide.');
+  }
+  if (result.status !== 'host-permission') {
+    throw new DomainError('APPROVAL_DECLINED', `Approval was ${result.status} in the host confirmation form.`);
+  }
+  if (!suppliedApprover) {
+    throw new DomainError('APPROVER_REQUIRED', 'The host does not support confirmation forms. Supply the human-confirmed approver through a host tool permission prompt, or use an interactive terminal.');
+  }
+  return { confirmation: 'host-permission' as const, approvedBy: suppliedApprover };
+}
+
+export function createToolHandlers({ confirm = async () => ({ status: 'unsupported' }) }: { confirm?: HumanConfirmer } = {}) {
   return {
     async sdd_list(input: unknown): Promise<ToolResult<unknown>> {
       const parsed = parse(listInputSchema, input); if ('ok' in parsed) return parsed;
@@ -143,7 +161,17 @@ export function createToolHandlers() {
     },
     async sdd_approve(input: unknown): Promise<ToolResult<unknown>> {
       const parsed = parse(approveInputSchema, input); if ('ok' in parsed) return parsed;
-      try { const { root, ...request } = parsed; return { ok: true, data: await createSddService({ root }).approve(request) }; } catch (error) { return toolError(error); }
+      try {
+        const { root, approvedBy, ...request } = parsed;
+        const service = createSddService({ root });
+        const preview = await service.previewApproval(request);
+        const result = await confirm({
+          kind: 'approval', preview, suggestedApprover: approvedBy ?? await gitUserName(root),
+        }, root);
+        const confirmed = resolveConfirmation(result, approvedBy);
+        const outcome = await service.approve({ ...request, ...confirmed, expectedHash: preview.hash });
+        return { ok: true, data: { ...outcome, ...confirmed } };
+      } catch (error) { return toolError(error); }
     },
     async sdd_submit_artifact(input: unknown): Promise<ToolResult<unknown>> {
       const parsed = parse(submitInputSchema, input); if ('ok' in parsed) return parsed;
@@ -166,7 +194,24 @@ export function createToolHandlers() {
     },
     async sdd_decide_design(input: unknown): Promise<ToolResult<unknown>> {
       const parsed = parse(decideDesignInputSchema, input); if ('ok' in parsed) return parsed;
-      try { const { root, ...request } = parsed; return { ok: true, data: await createSddService({ root }).decideDesign(request) }; } catch (error) { return toolError(error); }
+      try {
+        const { root, deliveryId, required, reason, approvedBy } = parsed;
+        const service = createSddService({ root });
+        const { delivery } = await service.getStatus({ deliveryId });
+        const result = await confirm({
+          kind: 'design-decision', deliveryId, title: delivery.title, suggestedRequired: required,
+          suggestedReason: reason, suggestedApprover: approvedBy ?? await gitUserName(root),
+        }, root);
+        const confirmed = resolveConfirmation(result, approvedBy);
+        const decision = result.status === 'confirmed' ? result : { required, reason };
+        if (typeof decision.required !== 'boolean' || !decision.reason?.trim()) {
+          throw new DomainError('DESIGN_DECISION_INVALID', 'The confirmation form must provide whether Design is required and a reason.');
+        }
+        const outcome = await service.decideDesign({
+          deliveryId, ...confirmed, required: decision.required, reason: decision.reason,
+        });
+        return { ok: true, data: { ...outcome, ...confirmed, required: decision.required, reason: decision.reason.trim() } };
+      } catch (error) { return toolError(error); }
     },
   };
 }

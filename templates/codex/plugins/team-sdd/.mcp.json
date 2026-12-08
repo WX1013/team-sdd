@@ -5,7 +5,15 @@
       "command": "node",
       "args": [
         "node_modules/@zbp/sdd/dist/mcp-server.js"
-      ]
+      ],
+      "tools": {
+        "sdd_approve": {
+          "approval_mode": "prompt"
+        },
+        "sdd_decide_design": {
+          "approval_mode": "prompt"
+        }
+      }
     }
   }
 }

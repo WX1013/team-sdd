@@ -2,16 +2,19 @@
 import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { Command, CommanderError, Option } from 'commander';
 import { checkPresetNames, detectCheckPreset, type CheckPreset, type ProjectConfig, type ProjectExecutionStrategy } from './config/project-config.js';
 import { DomainError } from './domain/errors.js';
-import { executionMethods, executionDelegations, type ExecutionMethod, type ExecutionDelegation, designImpacts, parseDeliveryId, type DeliveryMetadata } from './domain/types.js';
+import { confirmationStrength, type ApprovalConfirmation, type ApprovalArtifact, executionMethods, executionDelegations, type ExecutionMethod, type ExecutionDelegation, designImpacts, parseDeliveryId, type DeliveryMetadata } from './domain/types.js';
 import { createAgentContextService } from './workflow/agent-context-service.js';
 import { planProgress } from './runtime/plan-progress.js';
 import { renderArtifactTemplate } from './skills/registry.js';
 import { createSddService } from './workflow/service.js';
 import { createProjectAgentInstaller, installCurrentPackage, parseAgentSelection, parseSkillSelection, registerCodexProjectMarketplace, type ProjectAgentInstaller } from './agents/index.js';
+import { sha256 } from './artifacts/artifact-store.js';
+import { gitUserName } from './integrations/git-identity.js';
 import { evaluateAgentHookPayload, isGovernedStatePath } from './integrations/agent-guard.js';
 import { packageManifest as currentPackageManifest } from './package-info.js';
 import { openUrlInBrowser, startUiServer, type UiServerHandle } from './ui/index.js';
@@ -23,6 +26,8 @@ export type CliDependencies = {
   registerCodexProjectMarketplace?: typeof registerCodexProjectMarketplace;
   packageManifest?: { name: string; version: string };
   openBrowser?: (url: string) => void;
+  isInteractive?: boolean;
+  prompt?: (message: string) => Promise<string>;
   waitForUiShutdown?: (handle: UiServerHandle) => Promise<void>;
 };
 
@@ -106,6 +111,20 @@ async function readStdinText(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+async function promptTerminal(message: string): Promise<string> {
+  const readline = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    readline.setPrompt(message);
+    readline.prompt();
+    for await (const line of readline) return line;
+    return '';
+  } finally {
+    readline.close();
+  }
+}
+
+type ApprovalOptions = { by?: string; yes?: boolean };
+
 export async function runCli(args: string[], root = process.cwd(), dependencies: CliDependencies = {}): Promise<CliResult> {
   let stdout = '';
   let stderr = '';
@@ -119,6 +138,31 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
     writeOut: (value) => { stdout += value; },
     writeErr: (value) => { stderr += value; },
   });
+
+  const isInteractive = dependencies.isInteractive ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  const prompt = dependencies.prompt ?? promptTerminal;
+
+  function requireApprovalOption(options: ApprovalOptions): void {
+    if (!isInteractive && !options.yes) {
+      throw new DomainError('APPROVAL_CONFIRMATION_REQUIRED', 'Use an interactive terminal to confirm, or supply --yes for non-interactive approval.');
+    }
+  }
+
+  async function resolveApprover(options: ApprovalOptions): Promise<string> {
+    const approvedBy = options.by === undefined ? await gitUserName(root) : options.by.trim();
+    if (!approvedBy) throw new DomainError('APPROVER_REQUIRED', 'Set git config user.name or provide a non-blank --by name.');
+    return approvedBy;
+  }
+
+  async function confirmInTerminal(lines: string[], hash: string): Promise<ApprovalConfirmation> {
+    if (!isInteractive) return 'cli-non-tty';
+    const digest = hash.slice(7);
+    const answer = await prompt([...lines, `SHA-256: ${digest.slice(0, 8)}`, 'Enter the first 6 hex characters to confirm: '].join('\n'));
+    if (answer.trim().toLowerCase() !== digest.slice(0, 6)) {
+      throw new DomainError('APPROVAL_DECLINED', 'The confirmation prefix did not match.');
+    }
+    return 'cli-tty';
+  }
 
   type AgentSyncOptions = { agents?: string; skills?: string; install?: boolean; registerCodex?: boolean };
 
@@ -284,9 +328,19 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
   });
 
   program.command('approve <deliveryId> <artifact>')
-    .requiredOption('--by <name>')
-    .action(async (deliveryId, artifact, options) => {
-      await service.approve({ deliveryId: parseDeliveryId(deliveryId), artifact, approvedBy: options.by });
+    .option('--by <name>', 'approver name (defaults to Git user.name)')
+    .option('--yes', 'confirm non-interactive approval')
+    .action(async (id: string, artifact: ApprovalArtifact, options: ApprovalOptions) => {
+      const deliveryId = parseDeliveryId(id);
+      requireApprovalOption(options);
+      const approvedBy = await resolveApprover(options);
+      const preview = await service.previewApproval({ deliveryId, artifact });
+      const confirmation = await confirmInTerminal([
+        `Approve ${artifact} for ${deliveryId} — ${preview.deliveryTitle}`,
+        ...preview.paths,
+        `Approver: ${approvedBy}`,
+      ], preview.hash);
+      await service.approve({ deliveryId, artifact, approvedBy, confirmation, expectedHash: preview.hash });
       stdout += `Approved ${artifact} for ${deliveryId}.\n`;
     });
 
@@ -314,10 +368,22 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
   design.command('decide <deliveryId>')
     .requiredOption('--required <required>')
     .requiredOption('--reason <reason>')
-    .requiredOption('--by <name>')
-    .action(async (deliveryId, options: { required: string; reason: string; by: string }) => {
+    .option('--by <name>', 'approver name (defaults to Git user.name)')
+    .option('--yes', 'confirm non-interactive decision')
+    .action(async (id: string, options: ApprovalOptions & { required: string; reason: string }) => {
       if (!['true', 'false'].includes(options.required)) throw new Error('--required must be true or false');
-      await service.decideDesign({ deliveryId: parseDeliveryId(deliveryId), required: options.required === 'true', reason: options.reason, approvedBy: options.by });
+      const deliveryId = parseDeliveryId(id);
+      requireApprovalOption(options);
+      const approvedBy = await resolveApprover(options);
+      const { delivery } = await service.getStatus({ deliveryId });
+      const decision = { deliveryId, approvedBy, required: options.required === 'true', reason: options.reason.trim() };
+      const confirmation = await confirmInTerminal([
+        `Record Design decision for ${deliveryId} — ${delivery.title}`,
+        `Design required: ${decision.required}`,
+        `Reason: ${decision.reason}`,
+        `Approver: ${approvedBy}`,
+      ], sha256(JSON.stringify(decision)));
+      await service.decideDesign({ ...decision, confirmation });
       stdout += `Recorded human Design decision for ${deliveryId}.\n`;
     });
 
@@ -382,7 +448,11 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
       .map((artifact) => {
         const recorded = result.delivery.approvals[artifact];
         const status = !recorded ? 'not approved' : result.approvalsCurrent[artifact] ? 'current' : 'stale';
-        return `${artifact}: ${status}`;
+        if (!recorded) return `${artifact}: ${status}`;
+        const method = recorded.confirmation
+          ? `${recorded.confirmation} (${confirmationStrength(recorded.confirmation)})`
+          : '历史审批（未记录确认方式）';
+        return `${artifact}: ${status} · ${recorded.approvedBy} · ${method}`;
       })
       .join('\n');
     stdout += [
@@ -696,7 +766,9 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
   } catch (error) {
     if (error instanceof CommanderError && error.exitCode === 0) return { exitCode, stdout, stderr };
     exitCode = exitCode || 1;
-    stderr += `${error instanceof Error ? error.message : String(error)}\n`;
+    const code = error instanceof DomainError && (error.code.startsWith('APPROVAL_') || error.code === 'APPROVER_REQUIRED')
+      ? `[${error.code}] ` : '';
+    stderr += `${code}${error instanceof Error ? error.message : String(error)}\n`;
   }
   return { exitCode, stdout, stderr };
 }

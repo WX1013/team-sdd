@@ -54,9 +54,10 @@ describe('Team SDD project Agent templates', () => {
         }
       } else if (action === 'approve') {
         const tools = command.split('\n').find((line) => line.startsWith('allowed-tools:')) ?? '';
-        for (const required of ['Read', 'Bash(npx sdd *)', 'sdd_inspect', 'sdd_decide_design', 'sdd_submit_artifact']) {
+        for (const required of ['Read', 'Bash(npx sdd *)', 'sdd_inspect', 'sdd_submit_artifact']) {
           expect(tools).toContain(required);
         }
+        expect(tools).not.toMatch(/sdd_approve|sdd_decide_design/);
       } else {
         const tools = command.split('\n').find((line) => line.startsWith('allowed-tools:')) ?? '';
         expect(tools).toContain('Bash(npx sdd *)');
@@ -104,7 +105,7 @@ describe('Team SDD project Agent templates', () => {
     'templates/codex/plugins/team-sdd/skills/sdd-approve/SKILL.md',
   ])('%s requires explicit approval inputs in the current conversation', async (path) => {
     await expect(readFile(path, 'utf8')).resolves.toContain(
-      '只有用户在本次对话中明确授权并给出审批人和工件时，才可调用 `sdd_approve` 或 `npx sdd approve`。',
+      '只有用户在本次对话中明确表达对指定工件的批准意图后，才可发起审批确认。',
     );
   });
 

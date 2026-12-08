@@ -108,6 +108,11 @@ describe('project Agent templates', () => {
       expect(command).toContain('--submit');
       expect(command).toContain('.agents/skills/team-sdd/SKILL.md');
       expect(command).toContain('sdd_submit_artifact');
+      expect(command).toContain('核对 hash 并确认');
+      expect(command).toContain('host-permission');
+      expect(command).toContain('不得代加 `--yes`');
+      expect(command).toContain('无需重试');
+      expect(command).not.toContain('明确授权并给出审批人和工件');
     },
   );
 

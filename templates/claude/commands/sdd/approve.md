@@ -1,15 +1,17 @@
 ---
 description: 在用户明确授权后批准 Team SDD 工件。
-argument-hint: <delivery-id> <artifact> <approved-by> [--submit]
+argument-hint: <delivery-id> <artifact> [approved-by] [--submit]
 disable-model-invocation: true
 ---
 
 <!-- Team SDD managed: v1 -->
 # Team SDD：审批
 
-只有用户在本次对话中明确授权并给出审批人和工件时，才可调用 `sdd_approve` 或 `npx sdd approve`。
+只有用户在本次对话中明确表达对指定工件的批准意图后，才可发起审批确认。
 
-先读取 `.agents/skills/team-sdd/SKILL.md` 的「审批与提交」。MCP 可用时，调用 `mcp__team-sdd__sdd_get_context`。若 MCP 不可用，先运行 `npx sdd agent context <Delivery ID> --json`，后续按共享流程运行 `npx sdd`。用用户给出的 Delivery、工件和审批人按共享流程核对或记录审批（`mcp__team-sdd__sdd_approve`）。只询问缺少或有歧义的信息。
+先读取 `.agents/skills/team-sdd/SKILL.md` 的「审批与提交」。MCP 可用时，以项目根目录调用 `mcp__team-sdd__sdd_get_context`，核对 Delivery 和工件。用户主动提供的姓名可以用作建议值。需要新审批时，调用 `mcp__team-sdd__sdd_approve`，提示「请在弹出的确认框中核对 hash 并确认」。以确认记录中的实际姓名汇报，Agent 不得编造审批人。结果为 `host-permission` 时，说明本次采用较弱的宿主权限确认。用户拒绝或取消时如实汇报，无需重试。收到 `APPROVAL_CONFIRMATION_TIMEOUT` 时，告知用户核对当前版本后重新发起。
+
+若 MCP 不可用，或返回 `APPROVAL_CONFIRMATION_UNAVAILABLE`，请用户本人在交互终端运行 `npx sdd approve <Delivery ID> <artifact>`。Agent 不得代加 `--yes`。
 
 带 `--submit` 或明确要求推进时，审批后按共享流程确认前置条件，再调用 `mcp__team-sdd__sdd_submit_artifact` 或对应 CLI 命令。只要求审批时，完成审批即可。
 

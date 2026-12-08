@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { requirementPath } from '../../src/artifacts/artifact-store.js';
+import { defaultProjectConfig, writeProjectConfig } from '../../src/config/project-config.js';
 import { LocalDeliveryRepository } from '../../src/storage/local-repositories.js';
 import { createSddService } from '../../src/workflow/service.js';
 
@@ -44,15 +45,67 @@ describe('read-only repository audit', () => {
     await service.init();
     const deliveryId = 'DLV-001';
     await service.createDelivery({ id: deliveryId, title: 'Feature', type: 'FEATURE_CHANGE' });
-    await service.decideDesign({ deliveryId, reason: 'Design is needed', required: true, approvedBy: 'reviewer' });
+    await service.decideDesign({ confirmation: 'cli-tty', deliveryId, reason: 'Design is needed', required: true, approvedBy: 'reviewer' });
     await writeFile(requirementPath(root, deliveryId), 'draft');
-    await service.approve({ deliveryId, artifact: 'requirement', approvedBy: 'reviewer' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId, artifact: 'requirement', approvedBy: 'reviewer' });
     await expect(service.verifyRepository({ mode: 'hook' })).resolves.toEqual({ ok: true, findings: [] });
     const repository = new LocalDeliveryRepository(root);
     const delivery = await repository.read(deliveryId);
-    await repository.save({ ...delivery, approvals: {}, design: { required: false, reason: 'Different' } });
+    await repository.save({
+      ...delivery,
+      approvals: { requirement: { ...delivery.approvals.requirement!, confirmation: 'elicitation' } },
+      design: { ...delivery.design!, confirmation: 'elicitation' },
+    });
     const result = await service.verifyRepository({ mode: 'hook' });
     expect(result.findings.map(({ code }) => code)).toEqual(expect.arrayContaining(['APPROVAL_EVENT_MISMATCH', 'DESIGN_DECISION_EVENT_MISMATCH']));
+  });
+
+  it('checks confirmation strength in CI and accepts legacy records', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Feature', type: 'FEATURE_CHANGE' });
+    await writeFile(requirementPath(root, deliveryId), '# Draft');
+    await writeProjectConfig(root, { ...defaultProjectConfig, approval: { minimumConfirmation: 'weak' } });
+    await service.approve({ deliveryId, artifact: 'requirement', approvedBy: 'Reviewer', confirmation: 'cli-non-tty' });
+    await service.decideDesign({ deliveryId, required: false, reason: 'Reviewed', approvedBy: 'Reviewer', confirmation: 'host-permission' });
+    await writeProjectConfig(root, { ...defaultProjectConfig, approval: { minimumConfirmation: 'strong' } });
+    const weakFindings = async () => (await service.verifyRepository({ mode: 'ci' })).findings
+      .filter(({ code }) => code === 'APPROVAL_CONFIRMATION_TOO_WEAK');
+    expect(await weakFindings()).toHaveLength(2);
+    await expect(service.verifyRepository({ mode: 'hook' })).resolves.toEqual({ ok: true, findings: [] });
+
+    const repository = new LocalDeliveryRepository(root);
+    const delivery = await repository.read(deliveryId);
+    await repository.save({ ...delivery, state: 'SPEC' });
+    expect(await weakFindings()).toEqual([expect.objectContaining({ message: expect.stringContaining('requirement') })]);
+    await repository.save({ ...delivery, state: 'DONE' });
+    const completedFindings = (await service.verifyRepository({ mode: 'ci' })).findings.map(({ code }) => code);
+    expect(completedFindings).not.toContain('APPROVAL_CONFIRMATION_TOO_WEAK');
+    expect(completedFindings).toContain('DELIVERY_CHECK_RECORD_STALE');
+    delete delivery.approvals.requirement?.confirmation;
+    delete delivery.design?.confirmation;
+    delete delivery.design?.approvedBy;
+    await repository.save(delivery);
+    const history = await service.events({ deliveryId });
+    for (const event of history) delete event.metadata?.confirmation;
+    const log = join(root, '.sdd/events', `${deliveryId}.jsonl`);
+    await writeFile(log, history.map((event) => JSON.stringify(event)).join('\n') + '\n');
+    expect(await weakFindings()).toEqual([]);
+    await expect(service.verifyRepository({ mode: 'hook' })).resolves.toEqual({ ok: true, findings: [] });
+  });
+
+  it.each(['requirement.approved', 'design.decided'])('rejects an unknown confirmation on %s', async (type) => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Feature', type: 'FEATURE_CHANGE' });
+    await writeFile(requirementPath(root, deliveryId), '# Draft');
+    await service.approve({ deliveryId, artifact: 'requirement', approvedBy: 'Reviewer', confirmation: 'cli-tty' });
+    await service.decideDesign({ deliveryId, required: false, reason: 'Reviewed', approvedBy: 'Reviewer', confirmation: 'cli-tty' });
+    const history = await service.events({ deliveryId });
+    history.find((event) => event.type === type)!.metadata!.confirmation = 'agent';
+    await writeFile(join(root, '.sdd/events', `${deliveryId}.jsonl`), history.map((event) => JSON.stringify(event)).join('\n') + '\n');
+    const { findings } = await service.verifyRepository({ mode: 'hook' });
+    expect(findings).toContainEqual(expect.objectContaining({ code: 'EVENT_FIELDS_INVALID', message: expect.stringContaining(type) }));
   });
 
   it('reports symbolic links in Delivery and Spec enumeration', async () => {
@@ -232,7 +285,7 @@ describe('read-only repository audit', () => {
     const path = requirementPath(root, 'DLV-001');
     await mkdir(join(path, '..'), { recursive: true });
     await writeFile(path, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved scope');
-    await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'reviewer' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'reviewer' });
     await appendFile(path, '\nChanged after approval.\n');
 
     await expect(service.verifyRepository({ mode: 'hook' })).resolves.toMatchObject({

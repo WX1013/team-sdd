@@ -1,5 +1,10 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
+import { ErrorCode, McpError, type PrimitiveSchemaDefinition } from '@modelcontextprotocol/sdk/types.js';
+import { hasClaudeApprovalAskRules } from '../agents/approval-permissions.js';
+import { DomainError } from '../domain/errors.js';
+import type { HumanConfirmer } from './confirmation.js';
 import { packageVersion } from '../package-info.js';
 import {
   approveInputSchema,
@@ -45,7 +50,64 @@ function jsonResult(value: { ok: boolean }) {
   return { ...(value.ok ? {} : { isError: true }), content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
 }
 
-export function createMcpServer(): McpServer {
+const approvalConfirmationTimeoutMs = 10 * 60 * 1_000;
+
+function hostConfirmer(server: McpServer, workspaceRoot: string, options: RequestOptions): HumanConfirmer {
+  return async (request, root) => {
+    if (!server.server.getClientCapabilities()?.elicitation?.form) {
+      const client = server.server.getClientVersion();
+      return client?.name === 'claude-code' && await hasClaudeApprovalAskRules(root, workspaceRoot)
+        ? { status: 'host-permission' }
+        : { status: 'unsupported' };
+    }
+
+    const properties: Record<string, PrimitiveSchemaDefinition> = {
+      decision: { type: 'string', title: 'Decision', enum: ['approve', 'reject'] },
+      approvedBy: { type: 'string', title: 'Approver', minLength: 1, default: request.suggestedApprover },
+    };
+    let message: string;
+    if (request.kind === 'approval') {
+      const { preview } = request;
+      message = [
+        `Confirm ${preview.artifact} approval for ${preview.deliveryId} — ${preview.deliveryTitle}`,
+        ...preview.paths,
+        `SHA-256: ${preview.hash.slice(7, 15)}`,
+        `Existing current approval: ${preview.existingCurrent ? 'yes' : 'no'}`,
+      ].join('\n');
+    } else {
+      message = `Confirm the Design decision for ${request.deliveryId} — ${request.title}`;
+      properties.required = { type: 'boolean', title: 'Design required', default: request.suggestedRequired };
+      properties.reason = { type: 'string', title: 'Reason', minLength: 1, default: request.suggestedReason };
+    }
+
+    let response;
+    try {
+      response = await server.server.elicitInput({
+        mode: 'form', message,
+        requestedSchema: { type: 'object', properties, required: Object.keys(properties) },
+      }, { ...options, timeout: approvalConfirmationTimeoutMs });
+    } catch (error) {
+      if (options.signal?.aborted) return { status: 'cancelled' };
+      if (error instanceof McpError && error.code === ErrorCode.RequestTimeout) {
+        throw new DomainError('APPROVAL_CONFIRMATION_TIMEOUT', 'The approval confirmation expired. Review the current artifact and start a new confirmation, or use an interactive terminal.');
+      }
+      throw error;
+    }
+    if (response.action === 'cancel' || options.signal?.aborted) return { status: 'cancelled' };
+    if (response.action === 'decline' || response.content?.decision === 'reject') return { status: 'declined' };
+    const { decision, approvedBy, required, reason } = response.content ?? {};
+    if (decision !== 'approve' || typeof approvedBy !== 'string' || !approvedBy.trim()) {
+      throw new DomainError('APPROVAL_CONFIRMATION_INVALID', 'The confirmation form must contain an explicit approval and an approver.');
+    }
+    return {
+      status: 'confirmed', confirmation: 'elicitation', approvedBy: approvedBy.trim(),
+      ...(typeof required === 'boolean' && { required }),
+      ...(typeof reason === 'string' && { reason }),
+    };
+  };
+}
+
+export function createMcpServer(workspaceRoot = process.env.CLAUDE_PROJECT_DIR || process.cwd()): McpServer {
   const server = new McpServer({ name: 'team-sdd', version: packageVersion });
   const tools = createToolHandlers();
 
@@ -111,10 +173,12 @@ export function createMcpServer(): McpServer {
   }, async (input) => jsonResult(await tools.sdd_template(input)));
   server.registerTool('sdd_approve', {
     title: 'Approve Team SDD artifact',
-    description: 'Record an approval through the Team SDD Core service.',
+    description: 'Call only after the user expresses approval intent. The host prompts the user to confirm the artifact and hash when forms are supported.',
     inputSchema: approveInputSchema,
     annotations: mutationAnnotations,
-  }, async (input) => jsonResult(await tools.sdd_approve(input)));
+  }, async (input, { signal, requestId }) => jsonResult(await createToolHandlers({
+    confirm: hostConfirmer(server, workspaceRoot, { signal, relatedRequestId: requestId }),
+  }).sdd_approve(input)));
   server.registerTool('sdd_submit_artifact', {
     title: 'Submit Team SDD artifact',
     description: 'Submit an artifact and evidence through Core Gate evaluation.',
@@ -135,10 +199,12 @@ export function createMcpServer(): McpServer {
   }, async (input) => jsonResult(await tools.sdd_assess_design(input)));
   server.registerTool('sdd_decide_design', {
     title: 'Record human Team SDD Design decision',
-    description: 'Record an auditable human Design decision for a feature change.',
+    description: 'Call only after the user expresses intent to confirm the Design decision. A supported host prompts the user to confirm or edit the decision.',
     inputSchema: decideDesignInputSchema,
     annotations: mutationAnnotations,
-  }, async (input) => jsonResult(await tools.sdd_decide_design(input)));
+  }, async (input, { signal, requestId }) => jsonResult(await createToolHandlers({
+    confirm: hostConfirmer(server, workspaceRoot, { signal, relatedRequestId: requestId }),
+  }).sdd_decide_design(input)));
 
   return server;
 }

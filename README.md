@@ -154,12 +154,34 @@ Requirement → Technical Design（按类型/人工决定） → Spec Pack → P
 | 创建 | `/sdd:new [id] "<标题>" <类型>` | `/sdd-new [id] "<标题>" <类型>` | 创建 Delivery。类型为 `APPLICATION_INIT` 或 `FEATURE_CHANGE`。 |
 | 下一步 | `/sdd:next [id]` | `/sdd-next [id]` | 获取当前允许的工作与阻塞项。 |
 | 状态 | `/sdd:status [id]` | `/sdd-status [id]` | 查看 Workflow、Spec Packs、Current 与 Next。 |
-| 审批 | `/sdd:approve <id> <artifact> "<审批人>" [--submit]` | `/sdd-approve <id> <artifact> "<审批人>" [--submit]` | 审批 `requirement`、`design` 或 `spec`。附上 `--submit` 时，前置条件齐备后同轮提交推进。 |
+| 审批 | `/sdd:approve <id> <artifact> ["<审批人>"] [--submit]` | `/sdd-approve <id> <artifact> ["<审批人>"] [--submit]` | 审批 `requirement`、`design` 或 `spec`。附上 `--submit` 时，前置条件齐备后同轮提交推进。 |
 | 诊断 | `/sdd:doctor` | `/sdd-doctor` | 检查项目、Agent 配置与 Git Hook。 |
 
 创建时省略 ID 会生成 `DLV-001` 形式的编号，按现有数字编号和事件记录递增。`status`、`next` 和 `agent context` 仅在恰有一个未完成 Delivery 时可以省略 ID。多个交付未完成时会提示候选 ID，可用 `sdd list` 查看详情。也可以始终显式指定 ID，包括查询已完成的交付。
 
-`--submit` 用于上表的 Agent 审批快捷命令。在终端操作时，先运行 `npx sdd approve` 记录审批，前置条件齐备后再运行 `npx sdd submit` 推进。
+### 人工审批确认
+
+在对话中明确批准意图后，Agent 会请求宿主确认。核对确认框中的 Delivery、文件路径与 SHA-256 前 8 位，选择批准并提交。审批人默认取 `git config user.name`，可以在表单中修改。MCP 表单或终端预览之后，如果文件变更，Core 拒绝保存，请核对新版本后重新发起。整组 Spec 共用一个审批 hash。服务端最多等待表单回复 10 分钟。遇到 `APPROVAL_CONFIRMATION_TIMEOUT` 时，核对当前版本后重新发起审批。
+
+在终端运行 `npx sdd approve <id> <requirement|design|spec>`，输入所展示 hash 的前 6 位完成确认。`npx sdd design decide <id> --required <true|false> --reason "<理由>"` 同样需要终端确认，也可在支持表单的宿主中完成。两个命令都可用 `--by "<姓名>"` 覆盖 Git 用户名。
+
+| 记录的确认方式 | 强度 | 来源 |
+|---|---|---|
+| `elicitation` | strong | 在支持 MCP 表单的宿主中确认 |
+| `cli-tty` | strong | 在交互终端中输入 hash 前缀 |
+| `host-permission` | medium | 无表单时由符合项目规则的 Claude Code 发起工具权限询问，需显式提供审批人 |
+| `cli-non-tty` | weak | 非交互 CLI 显式传入 `--yes` |
+
+`host-permission` 仅适用于已识别的 Claude Code 会话项目，且项目必须配置两项审批工具的 `permissions.ask`。其他无表单宿主请使用交互终端。MCP 服务仍需信任宿主执行询问。此路径在工具许可通过后才计算审批 hash。请关闭审批工具的自动允许，可通过 `npx sdd doctor` 检查项目配置中已知的自动允许规则。非交互 CLI 的 `--yes` 表明调用方选择继续。若项目要求有表单或终端交互记录，可在 `.sdd/config.yaml` 中设置最低强度。
+
+```yaml
+approval:
+  minimumConfirmation: strong
+```
+
+默认门槛为 `medium`。审批脚本需显式配置 `weak` 才能使用 `--yes`。新审批和 Design 决定在写入时校验门槛。`npx sdd verify --ci` 会检查仍可重新确认的条目。已完成的交付和已锁定的 Design 决定继续接受 hash 和事件一致性等审计。使用 `npx sdd inspect <id>` 或 UI 查看审批详情。
+
+快捷命令可附上 `--submit`，在确认并通过前置检查后推进。使用终端时，先完成审批，再运行 `npx sdd submit`。
 
 没有 Agent、在脚本中或需要排障时使用 CLI：
 

@@ -4,6 +4,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { replaceTextFile } from '../storage/atomic-write.js';
+import { approvalAskHosts, approvalAskRules } from './approval-permissions.js';
 import { DomainError } from '../domain/errors.js';
 import { claudePreToolUseHookCommand, claudePreToolUseMatcher, legacyClaudePreToolUseHookCommand } from '../integrations/agent-guard.js';
 import {
@@ -169,6 +170,12 @@ function parseManifest(raw: string | undefined): AgentInstallManifest {
       if (!value.managedEntries || typeof value.managedEntries !== 'object' || Array.isArray(value.managedEntries)) {
         throw new Error('schema');
       }
+      const { approvalAsk } = value.managedEntries;
+      if (approvalAsk !== undefined && (!approvalAsk || typeof approvalAsk !== 'object' || Array.isArray(approvalAsk)
+        || Object.entries(approvalAsk).some(([host, rules]) => !approvalAskHosts.some((candidate) => candidate === host)
+          || !Array.isArray(rules) || rules.some((rule) => !approvalAskRules.includes(rule))))) {
+        throw new Error('schema');
+      }
       for (const key of ['mcp', 'cursorMcp', 'claudeGuardHook', 'claudeGuardHookPortable', 'codexMarketplace'] as const) {
         const flag = (value.managedEntries as Record<string, unknown>)[key];
         if (flag !== undefined && typeof flag !== 'boolean') {
@@ -325,6 +332,19 @@ async function planMcpRemoval(root: string, relativePath: string): Promise<Remov
   if (!sameJson(record['team-sdd'], teamSddMcpServer)) return;
   delete record['team-sdd'];
   return { path: relativePath, before: existing, after: `${JSON.stringify({ ...config, mcpServers: record }, null, 2)}\n` };
+}
+
+function approvalPermissions(settings: Record<string, unknown>, path: string) {
+  const permissions = settings.permissions ?? {};
+  if (typeof permissions !== 'object' || Array.isArray(permissions)) {
+    throw new DomainError('AGENT_APPROVAL_PERMISSIONS_INVALID', `${path} permissions must be an object.`);
+  }
+  const record = permissions as Record<string, unknown>;
+  const ask = record.ask ?? [];
+  if (!Array.isArray(ask) || ask.some((rule) => typeof rule !== 'string')) {
+    throw new DomainError('AGENT_APPROVAL_PERMISSIONS_INVALID', `${path} permissions.ask must be an array of strings.`);
+  }
+  return { record, ask: ask as string[] };
 }
 
 async function planClaudeGuardRemoval(root: string, portable: boolean): Promise<RemovalEdit | undefined> {
@@ -591,8 +611,27 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
       manifest.managedEntries = { ...manifest.managedEntries, cursorMcp: true };
     }
     if (claudeSettingsContent) {
-      stageSyncFile(claudeSettingsRelativePath, claudeSettingsContent, claudeSettingsBefore);
       manifest.managedEntries = { ...manifest.managedEntries, claudeGuardHook: true, claudeGuardHookPortable: true };
+    }
+    for (const host of approvalAskHosts) {
+      if (!input.agents.includes(host)) continue;
+      const path = `.${host}/settings.json`;
+      const before = host === 'claude' ? claudeSettingsBefore : await readOptionalFile(root, path);
+      const content = host === 'claude' ? claudeSettingsContent ?? before : before;
+      const settings = parseJsonObject(content ?? '{}', 'AGENT_APPROVAL_PERMISSIONS_INVALID', path);
+      const { record, ask } = approvalPermissions(settings, path);
+      const added = approvalAskRules.filter((rule) => !ask.includes(rule));
+      if (added.length > 0) {
+        settings.permissions = { ...record, ask: [...ask, ...added] };
+        const owned = manifest.managedEntries?.approvalAsk?.[host] ?? [];
+        manifest.managedEntries = {
+          ...manifest.managedEntries,
+          approvalAsk: { ...manifest.managedEntries?.approvalAsk, [host]: [...new Set([...owned, ...added])] },
+        };
+        stageSyncFile(path, `${JSON.stringify(settings, null, 2)}\n`, before);
+      } else if (content !== undefined) {
+        stageSyncFile(path, content, before);
+      }
     }
     if (marketplaceContent) {
       stageSyncFile('.agents/plugins/marketplace.json', marketplaceContent, marketplaceBefore);
@@ -727,10 +766,32 @@ export function createProjectAgentInstaller(input: { templateRoot?: string } = {
       if (!removing.has(path) && record.agent !== 'shared') remainingAgents.add(record.agent);
     }
 
-    if (input.agents.includes('claude') && manifest.managedEntries?.claudeGuardHook) {
-      stage(await planClaudeGuardRemoval(root, manifest.managedEntries.claudeGuardHookPortable === true));
-      delete manifest.managedEntries.claudeGuardHook;
-      delete manifest.managedEntries.claudeGuardHookPortable;
+    for (const host of approvalAskHosts) {
+      if (!input.agents.includes(host) || !manifest.managedEntries) continue;
+      const managed = manifest.managedEntries;
+      let edit: RemovalEdit | undefined;
+      if (host === 'claude' && managed.claudeGuardHook) {
+        edit = await planClaudeGuardRemoval(root, managed.claudeGuardHookPortable === true);
+        delete managed.claudeGuardHook;
+        delete managed.claudeGuardHookPortable;
+      }
+      const owned = managed.approvalAsk?.[host];
+      if (owned?.length) {
+        const path = `.${host}/settings.json`;
+        const before = edit?.before ?? await readOptionalFile(root, path);
+        if (before !== undefined) {
+          const settings = parseJsonObject(edit?.after ?? before, 'AGENT_APPROVAL_PERMISSIONS_INVALID', path);
+          const { record, ask } = approvalPermissions(settings, path);
+          const kept = ask.filter((rule) => !owned.some((candidate) => candidate === rule));
+          if (kept.length !== ask.length) {
+            settings.permissions = { ...record, ask: kept };
+            edit = { path, before, after: `${JSON.stringify(settings, null, 2)}\n` };
+          }
+        }
+        delete managed.approvalAsk?.[host];
+        if (Object.keys(managed.approvalAsk ?? {}).length === 0) delete managed.approvalAsk;
+      }
+      stage(edit);
     }
     const ownsMcp = manifest.managedEntries?.mcp === true
       || (manifest.managedEntries?.mcp === undefined && removedMcpAgent);

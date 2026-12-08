@@ -3,19 +3,21 @@ import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
 import { z } from 'zod';
 import { DomainError } from '../domain/errors.js';
-import { executionMethods, executionDelegations, parseDeliveryId, type DeliveryId, type DeliveryMetadata, type WorkflowEvent } from '../domain/types.js';
+import { approvalConfirmations, executionMethods, executionDelegations, parseDeliveryId, type DeliveryId, type DeliveryMetadata, type WorkflowEvent } from '../domain/types.js';
 import type { DeliveryRepository, EventRepository } from './ports.js';
 import { replaceTextFile } from './atomic-write.js';
 import { assertProjectPath } from './project-paths.js';
 
 const deliveryStateSchema = z.enum(['REQUIREMENT', 'DESIGN', 'SPEC', 'EXECUTION', 'CHECK', 'DONE']);
 const specStateSchema = z.enum(['READY', 'PLAN', 'CODE', 'CHECK', 'DONE']);
+const confirmationSchema = z.enum(approvalConfirmations);
 const approvalSchema = z.object({
   artifact: z.enum(['requirement', 'design', 'spec']),
   hash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
   actorType: z.literal('human'),
   approvedBy: z.string().min(1),
   approvedAt: z.string().datetime(),
+  confirmation: confirmationSchema.optional(),
 }).strict();
 
 const deliveryMetadataSchema = z.object({
@@ -23,7 +25,10 @@ const deliveryMetadataSchema = z.object({
   title: z.string().min(1),
   type: z.enum(['APPLICATION_INIT', 'FEATURE_CHANGE']),
   state: deliveryStateSchema,
-  design: z.object({ required: z.boolean(), reason: z.string().min(1) }).strict().optional(),
+  design: z.object({
+    required: z.boolean(), reason: z.string().min(1),
+    confirmation: confirmationSchema.optional(), approvedBy: z.string().trim().min(1).optional(),
+  }).strict().optional(),
   execution: z.object({
     method: z.enum(executionMethods), delegation: z.enum(executionDelegations),
     selectedBy: z.string().trim().min(1), selectedAt: z.string().datetime(), reason: z.string().optional(),

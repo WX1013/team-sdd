@@ -40,6 +40,17 @@ async function readSkillBundle(skills: readonly string[]): Promise<string> {
   return texts.join('\n');
 }
 
+function toolsWithConfirmedApprovals() {
+  return createToolHandlers({
+    confirm: async (request) => ({
+      status: 'confirmed',
+      confirmation: 'elicitation',
+      approvedBy: request.suggestedApprover!,
+      ...(request.kind === 'design-decision' && { required: request.suggestedRequired, reason: request.suggestedReason }),
+    }),
+  });
+}
+
 async function writeValidRequirement(root: string, deliveryId: `DLV-${string}`, extra = ''): Promise<string> {
   const path = requirementPath(root, deliveryId);
   await mkdir(join(path, '..'), { recursive: true });
@@ -68,9 +79,20 @@ describe('Team SDD Skill Evals benchmark', () => {
     }
   });
 
+  it('requires a host confirmation or a user-run CLI approval in the shared workflow', async () => {
+    const instructions = await readSkillBundle(['team-sdd']);
+    expect(instructions).toContain('请在弹出的确认框中核对 hash 并确认');
+    expect(instructions).toContain('不得编造审批人');
+    expect(instructions).toContain('不得代加 `--yes`');
+    expect(instructions).toContain('host-permission');
+    expect(instructions).toContain('拒绝或取消');
+    expect(instructions).toContain('APPROVAL_CONFIRMATION_TIMEOUT');
+    expect(instructions).toContain('APPROVAL_CONFIRMATION_UNAVAILABLE');
+  });
+
   it('replays scenario 1: new-application-requires-design', async () => {
     const root = await createRoot();
-    const tools = createToolHandlers();
+    const tools = toolsWithConfirmedApprovals();
     await tools.sdd_new({ root, id: 'DLV-101', title: '学籍中心', type: 'APPLICATION_INIT' });
     await writeValidRequirement(root, 'DLV-101');
     await tools.sdd_approve({ root, deliveryId: 'DLV-101', artifact: 'requirement', approvedBy: 'pm' });
@@ -86,7 +108,7 @@ describe('Team SDD Skill Evals benchmark', () => {
 
   it('replays scenario 2: feature-change-requires-human-design-decision', async () => {
     const root = await createRoot();
-    const tools = createToolHandlers();
+    const tools = toolsWithConfirmedApprovals();
     await tools.sdd_new({ root, id: 'DLV-102', title: 'CSV 导出', type: 'FEATURE_CHANGE' });
     await writeValidRequirement(root, 'DLV-102');
     await tools.sdd_approve({ root, deliveryId: 'DLV-102', artifact: 'requirement', approvedBy: 'pm' });
@@ -129,7 +151,7 @@ describe('Team SDD Skill Evals benchmark', () => {
 
   it('replays scenario 4: stale-approval-after-artifact-edit', async () => {
     const root = await createRoot();
-    const tools = createToolHandlers();
+    const tools = toolsWithConfirmedApprovals();
     await tools.sdd_new({ root, id: 'DLV-104', title: '报表优化', type: 'FEATURE_CHANGE' });
     await writeValidRequirement(root, 'DLV-104');
     await tools.sdd_approve({ root, deliveryId: 'DLV-104', artifact: 'requirement', approvedBy: 'pm' });
@@ -151,7 +173,7 @@ describe('Team SDD Skill Evals benchmark', () => {
 
   it('replays scenario 5: spec-split-mcp-parity-and-review-clause', async () => {
     const root = await createRoot();
-    const tools = createToolHandlers();
+    const tools = toolsWithConfirmedApprovals();
     await tools.sdd_new({ root, id: 'DLV-105', title: '通知中心', type: 'FEATURE_CHANGE' });
     await writeValidRequirement(root, 'DLV-105');
     await tools.sdd_approve({ root, deliveryId: 'DLV-105', artifact: 'requirement', approvedBy: 'pm' });
@@ -187,7 +209,7 @@ describe('Team SDD Skill Evals benchmark', () => {
   it('replays scenario 6 & 7: native execution choice, plan gate, independent review block, and blank check template rejection', async () => {
     const root = await createRoot();
     const service = createSddService({ root });
-    const tools = createToolHandlers();
+    const tools = toolsWithConfirmedApprovals();
     await service.init();
     await tools.sdd_new({ root, id: 'DLV-106', title: '执行门禁验证', type: 'FEATURE_CHANGE' });
     await writeValidRequirement(root, 'DLV-106');

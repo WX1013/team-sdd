@@ -31,6 +31,10 @@ describe('Team SDD Codex & Claude Code Plugin', () => {
 
     expect(codexMcp.mcpServers['team-sdd']).toMatchObject({
       command: 'node', args: ['./bin/mcp-server.mjs'], cwd: '.', env_vars: ['SDD_PROJECT_DIR'],
+      tools: {
+        sdd_approve: { approval_mode: 'prompt' },
+        sdd_decide_design: { approval_mode: 'prompt' },
+      },
     });
     expect(claudeMcp.mcpServers['team-sdd']).toMatchObject({
       command: 'node',

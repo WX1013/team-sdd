@@ -2,10 +2,14 @@ import { spawn } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ArtifactStore, sha256 } from '../artifacts/artifact-store.js';
-import { detectCheckPreset, readProjectConfig, resolveProjectCheckCommands, type ProjectConfig } from '../config/project-config.js';
+import { defaultMinimumConfirmation, detectCheckPreset, readProjectConfig, resolveProjectCheckCommands, type ProjectConfig } from '../config/project-config.js';
 import { transitionDelivery, transitionSpec } from '../domain/transitions.js';
+import { approvalConfirmations, meetsMinimumConfirmation } from '../domain/types.js';
 import type {
+  Approval,
   ApprovalArtifact,
+  ApprovalConfirmation,
+  ConfirmationStrength,
   DeliveryMetadata,
   DeliveryState,
   SpecId,
@@ -22,9 +26,11 @@ import type { AuditFinding, AuditResult, VerifyMode } from './types.js';
 
 const deliveryStates = new Set<DeliveryState>(['REQUIREMENT', 'DESIGN', 'SPEC', 'EXECUTION', 'CHECK', 'DONE']);
 const specStates = new Set<SpecState>(['READY', 'PLAN', 'CODE', 'CHECK', 'DONE']);
+const approvalArtifacts = ['requirement', 'design', 'spec'] as const;
+const approvalEventTypes = approvalArtifacts.map((artifact) => `${artifact}.approved`);
 const knownEventTypes = new Set([
   'delivery.created', 'delivery.transitioned', 'delivery.completed',
-  'execution.selected', 'design.decided', 'requirement.approved', 'design.approved', 'spec.approved',
+  'execution.selected', 'design.decided', ...approvalEventTypes,
   'spec.created', 'spec.reviewed', 'spec.transitioned', 'artifact.submitted', 'check.failed',
 ]);
 
@@ -54,6 +60,11 @@ function eventArtifact(delivery: DeliveryMetadata): string {
 
 function eventFieldError(event: WorkflowEvent): string | undefined {
   const metadata = event.metadata;
+  const isApproval = approvalEventTypes.some((type) => type === event.type);
+  if ((isApproval || event.type === 'design.decided') && metadata?.confirmation !== undefined
+    && !approvalConfirmations.includes(metadata.confirmation as ApprovalConfirmation)) {
+    return `${event.type} has an unsupported confirmation method.`;
+  }
   if (event.type === 'execution.selected' && (metadata?.actorType !== 'human' || typeof metadata.selectedBy !== 'string' || !metadata.selectedBy.trim() || !['native', 'superpowers'].includes(String(metadata.method)) || !['inline', 'auto', 'subagent'].includes(String(metadata.delegation)))) return 'execution.selected requires a human selector and valid method/delegation.';
   const hasHash = typeof metadata?.hash === 'string' && /^sha256:[a-f0-9]{64}$/.test(metadata.hash);
   if (event.type === 'design.decided' && (metadata?.actorType !== 'human' || typeof metadata.approvedBy !== 'string' || !metadata.approvedBy.trim() || typeof metadata.required !== 'boolean' || typeof metadata.reason !== 'string' || !metadata.reason.trim())) {
@@ -65,7 +76,7 @@ function eventFieldError(event: WorkflowEvent): string | undefined {
   if (event.type === 'artifact.submitted' && (typeof metadata?.kind !== 'string' || !['requirement', 'design', 'spec', 'plan', 'check'].includes(metadata.kind) || !hasHash || ((metadata.kind === 'spec' || metadata.kind === 'plan') && typeof metadata.specId !== 'string'))) {
     return 'artifact.submitted requires a valid artifact kind, SHA-256 hash, and Spec Pack ID for Spec, Plan, or Check artifacts.';
   }
-  if (['requirement.approved', 'design.approved', 'spec.approved'].includes(event.type) && (typeof metadata?.approvedBy !== 'string' || !metadata.approvedBy.trim() || !hasHash)) {
+  if (isApproval && (typeof metadata?.approvedBy !== 'string' || !metadata.approvedBy.trim() || !hasHash)) {
     return `${event.type} requires an approver and SHA-256 hash.`;
   }
   if (event.type === 'spec.reviewed' && (!hasHash || typeof metadata?.specId !== 'string' || !/^SP-[A-Za-z0-9][A-Za-z0-9_-]*$/.test(metadata.specId))) return 'spec.reviewed requires a Spec ID and accepted report hash.';
@@ -75,15 +86,13 @@ function eventFieldError(event: WorkflowEvent): string | undefined {
   return undefined;
 }
 
-const approvalArtifacts = ['requirement', 'design', 'spec'] as const;
-
 function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): AuditFinding[] {
   const findings: AuditFinding[] = [];
   const artifact = eventArtifact(delivery);
   let deliveryState: DeliveryState | undefined;
   let deliveryCreated = false;
-  let designDecision: { required: boolean; reason: string } | undefined;
-  const latestApprovals = new Map<ApprovalArtifact, { hash: unknown; approvedBy: unknown }>();
+  let designDecision: DeliveryMetadata['design'];
+  const latestApprovals = new Map<ApprovalArtifact, WorkflowEvent['metadata']>();
   let deliveryCheckSubmitted = false;
   let completionCount = 0;
   let executionSelections = 0;
@@ -205,7 +214,7 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
     const approvedArtifact = approvalArtifacts.find((name) => event.type === `${name}.approved`);
     if (approvedArtifact) {
       if (!deliveryCreated || deliveryState === 'DONE') deliveryHistoryFinding('Approval event is outside an open Delivery.');
-      latestApprovals.set(approvedArtifact, { hash: event.metadata?.hash, approvedBy: event.metadata?.approvedBy });
+      latestApprovals.set(approvedArtifact, event.metadata);
       continue;
     }
 
@@ -213,7 +222,12 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
       if (delivery.type !== 'FEATURE_CHANGE' || deliveryState !== 'REQUIREMENT') {
         deliveryHistoryFinding('A Design decision is only valid during Requirement for a Feature Change.');
       } else {
-        designDecision = { required: event.metadata!.required as boolean, reason: event.metadata!.reason as string };
+        designDecision = {
+          required: event.metadata!.required as boolean,
+          reason: event.metadata!.reason as string,
+          approvedBy: event.metadata!.approvedBy as string,
+          confirmation: event.metadata!.confirmation as ApprovalConfirmation | undefined,
+        };
       }
       continue;
     }
@@ -302,13 +316,16 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
 
   if (delivery.type === 'FEATURE_CHANGE' && (
     delivery.design?.required !== designDecision?.required || delivery.design?.reason !== designDecision?.reason
+    || delivery.design?.confirmation !== designDecision?.confirmation
+    || ((delivery.design?.confirmation || delivery.design?.approvedBy !== undefined) && delivery.design?.approvedBy !== designDecision?.approvedBy)
   )) {
     findings.push(finding('DESIGN_DECISION_EVENT_MISMATCH', 'Feature Change metadata differs from its recorded human Design decision.', artifact, 'Restore the recorded human Design decision without rewriting workflow history.'));
   }
   for (const name of approvalArtifacts) {
     const approval = delivery.approvals[name];
     const logged = latestApprovals.get(name);
-    if (approval?.hash !== logged?.hash || approval?.approvedBy !== logged?.approvedBy) {
+    if (approval?.hash !== logged?.hash || approval?.approvedBy !== logged?.approvedBy
+      || approval?.confirmation !== logged?.confirmation) {
       findings.push(finding('APPROVAL_EVENT_MISMATCH', `${name} approval differs from its latest matching event.`, artifact, 'Reconcile the approval with its human approval event.'));
     }
   }
@@ -524,10 +541,28 @@ async function evaluateActiveGate(
   };
 }
 
+function auditApprovalStrength(delivery: DeliveryMetadata, minimum: ConfirmationStrength): AuditFinding[] {
+  const recorded: [string, Pick<Approval, 'confirmation'> | undefined][] = [
+    ...approvalArtifacts.map((artifact): [string, Approval | undefined] => [artifact, delivery.approvals[artifact]]),
+  ];
+  // A Design decision is immutable after Requirement. Later policy changes cannot be applied to it.
+  if (delivery.state === 'REQUIREMENT') recorded.push(['Design decision', delivery.design]);
+  return recorded.flatMap(([label, approval]) => {
+    if (!approval?.confirmation || meetsMinimumConfirmation(approval.confirmation, minimum)) return [];
+    return [finding(
+      'APPROVAL_CONFIRMATION_TOO_WEAK',
+      `${label} uses ${approval.confirmation}, below the ${minimum} project minimum.`,
+      join('sdd', 'deliveries', delivery.id, 'delivery.yaml'),
+      'Use a confirmation form or an interactive terminal for approvals that can be recorded again.',
+    )];
+  });
+}
+
 export async function auditDelivery(input: {
   root: string;
   delivery: DeliveryMetadata;
   mode: VerifyMode;
+  minimumConfirmation?: ConfirmationStrength;
 }): Promise<AuditResult> {
   const findings: AuditFinding[] = [];
   const events = new LocalEventRepository(input.root);
@@ -577,6 +612,12 @@ export async function auditDelivery(input: {
   }
 
   if (input.mode === 'ci') {
+    if (input.delivery.state !== 'DONE') {
+      const minimum = input.minimumConfirmation
+        ?? (await readProjectConfig(input.root).catch(() => undefined))?.approval?.minimumConfirmation
+        ?? defaultMinimumConfirmation;
+      findings.push(...auditApprovalStrength(input.delivery, minimum));
+    }
     try {
       const gate = await evaluateActiveGate(input.delivery, artifacts);
       if (!gate.ok) findings.push(...gate.findings);
@@ -638,7 +679,9 @@ export async function auditRepository(input: {
       ));
       continue;
     }
-    const deliveryAudit = await auditDelivery({ root: input.root, delivery, mode: input.mode });
+    const deliveryAudit = await auditDelivery({
+      root: input.root, delivery, mode: input.mode, minimumConfirmation: config?.approval?.minimumConfirmation ?? defaultMinimumConfirmation,
+    });
     findings.push(...deliveryAudit.findings);
   }
 

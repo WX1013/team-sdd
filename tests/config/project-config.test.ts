@@ -35,6 +35,16 @@ describe('project configuration and repository enumeration', () => {
     });
   });
 
+  it('round-trips an optional approval policy and rejects unknown strengths', async () => {
+    const root = await createRoot();
+    const config = { ...defaultProjectConfig, approval: { minimumConfirmation: 'strong' } } as const;
+    await writeProjectConfig(root, config);
+    await expect(readProjectConfig(root)).resolves.toEqual(config);
+    const path = join(root, '.sdd/config.yaml');
+    await writeFile(path, (await readFile(path, 'utf8')).replace('strong', 'strict'));
+    await expect(readProjectConfig(root)).rejects.toMatchObject({ code: 'INVALID_PROJECT_CONFIG' });
+  });
+
   it('rejects an unsupported execution strategy', async () => {
     const root = await createRoot();
     const configDirectory = join(root, '.sdd');

@@ -22,10 +22,11 @@ Core 是状态、审批和门禁的唯一权威；Skill 负责解释下一步、
 
 ## 审批与提交
 
-1. 读取 Context 核对 Delivery、当前阶段和用户已审阅的产物。仅在明确授权后记录审批。审批人、工件和批准意图已经明确时，直接操作。只询问缺少或有歧义的信息，审批人由用户明确给出。
-2. 用 `npx sdd inspect <Delivery ID> --json` 或 MCP `sdd_inspect` 的 `approvalsCurrent` 核对审批。已有当前版本的有效审批就复用，并汇报记录中的实际审批人。需要记录审批时，调用 `npx sdd approve <Delivery ID> <requirement|design|spec> --by "<审批人>"` 或 MCP `sdd_approve`。审批后改了文件就重新请批。
-3. 只要求审批时，只记录审批并汇报当前阶段。用户明确说「批准并推进」或用审批快捷命令附上 `--submit` 时，在同一轮交互先完成审批，再重新 Inspect，确认审批有效、当前阶段匹配且前置条件齐备后运行 `npx sdd submit <Delivery ID> <requirement|design|spec>` 或 MCP `sdd_submit_artifact`。Spec 审批覆盖整组，提交时按 Context 传入该组的一个 Spec ID（CLI 加 `--spec <Spec ID>`，MCP 传 `specId`）。提交后重新读取 Context，并按提交结果或 Inspect 汇报 Delivery 的实际状态。
-4. `FEATURE_CHANGE` 的 Requirement 还需有权决定的人明确给出是否需要技术设计及理由。收到明确的决定和记录授权后，用 `npx sdd design decide` 或 MCP `sdd_decide_design` 记录。缺少决定时不提交 Requirement，只请负责人补齐决定。已记录且仍有效的审批可以复用。若提交被门禁拒绝，汇报已完成的审批、当前阶段、阻塞原因和下一步。批准不等于已提交。
+1. 读取 Context 核对 Delivery、当前阶段和用户已审阅的产物。仅在明确授权后记录审批。只询问缺少或有歧义的信息。表单可使用 Git 用户名或用户给出的姓名作为默认值，最终审批人以表单为准。Agent 不得编造审批人。
+2. 用 `npx sdd inspect <Delivery ID> --json` 或 MCP `sdd_inspect` 的 `approvalsCurrent` 核对审批。已有当前版本的有效审批就复用，并汇报记录中的实际审批人。需要新审批时，在用户表达批准意图后调用 `sdd_approve` 并提示「请在弹出的确认框中核对 hash 并确认」。只有依赖宿主工具权限询问时才需要用户提供审批人，并由用户本人确认工具调用。结果为 `host-permission` 时，说明本次采用较弱的宿主权限确认。用户拒绝或取消时如实汇报，无需重试。收到 `APPROVAL_CONFIRMATION_TIMEOUT` 时，说明本次表单已过期，请用户核对当前版本并重新发起审批。审批后改了文件就重新请批。
+3. 若 MCP 不可用，或返回 `APPROVAL_CONFIRMATION_UNAVAILABLE`，请用户本人在交互终端运行 `npx sdd approve <Delivery ID> <requirement|design|spec>`，核对 hash 后输入前缀。Agent 不得代加 `--yes`。
+4. 只要求审批时，只记录审批并汇报当前阶段。用户明确说「批准并推进」或用审批快捷命令附上 `--submit` 时，在同一轮交互先完成审批，再重新 Inspect，确认审批有效、当前阶段匹配且前置条件齐备后运行 `npx sdd submit <Delivery ID> <requirement|design|spec>` 或 MCP `sdd_submit_artifact`。Spec 审批覆盖整组，提交时按 Context 传入该组的一个 Spec ID（CLI 加 `--spec <Spec ID>`，MCP 传 `specId`）。提交后重新读取 Context，并按提交结果或 Inspect 汇报 Delivery 的实际状态。
+5. `FEATURE_CHANGE` 的 Requirement 还需有权决定的人明确给出是否需要技术设计及理由。收到明确决定和记录授权后调用 MCP `sdd_decide_design`，由用户在表单核对决定和理由。也可请用户本人运行交互式 `npx sdd design decide`。上述身份、权限回退和拒绝处理同样适用。缺少决定时不提交 Requirement，只请负责人补齐决定。若提交被门禁拒绝，汇报已完成的审批、当前阶段、阻塞原因和下一步。批准不等于已提交。
 
 ## 平台接入（可选，项目中已安装时按需阅读）
 

@@ -19,6 +19,44 @@ afterEach(async () => {
 });
 
 describe('Team SDD MCP Tool adapters', () => {
+  it.each(['confirmed', 'declined', 'cancelled', 'unsupported', 'host-permission'] as const)('handles %s approval confirmation', async (status) => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Records', type: 'FEATURE_CHANGE' });
+    await writeFile(requirementPath(root, deliveryId), '# Requirement');
+    const tools = createToolHandlers({ confirm: async () => status === 'confirmed'
+      ? { status, confirmation: 'elicitation', approvedBy: 'Actual reviewer' }
+      : { status } });
+
+    const result = await tools.sdd_approve({ root, deliveryId, artifact: 'requirement', approvedBy: 'Suggested reviewer' });
+    if (status === 'declined' || status === 'cancelled' || status === 'unsupported') {
+      expect(result).toMatchObject({ ok: false, error: { code: status === 'unsupported' ? 'APPROVAL_CONFIRMATION_UNAVAILABLE' : 'APPROVAL_DECLINED' } });
+      expect(await service.events({ deliveryId })).toHaveLength(1);
+    } else {
+      const expected = status === 'confirmed'
+        ? { confirmation: 'elicitation', approvedBy: 'Actual reviewer' }
+        : { confirmation: 'host-permission', approvedBy: 'Suggested reviewer' };
+      expect(result).toMatchObject({ ok: true, data: expected });
+      expect((await service.getStatus({ deliveryId })).delivery.approvals.requirement).toMatchObject(expected);
+    }
+  });
+
+  it('refuses approval if the file changes during confirmation', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Records', type: 'FEATURE_CHANGE' });
+    const path = requirementPath(root, deliveryId);
+    await writeFile(path, '# First');
+    const tools = createToolHandlers({ confirm: async () => {
+      await writeFile(path, '# Replaced');
+      return { status: 'confirmed', confirmation: 'elicitation', approvedBy: 'Reviewer' };
+    } });
+    await expect(tools.sdd_approve({ root, deliveryId, artifact: 'requirement' })).resolves.toMatchObject({
+      ok: false, error: { code: 'APPROVAL_HASH_CHANGED' },
+    });
+    expect(await service.events({ deliveryId })).toHaveLength(1);
+  });
+
   it('uses the same optional Delivery lookup for status, next and context', async () => {
     const root = await createRoot();
     const tools = createToolHandlers();
@@ -88,11 +126,11 @@ describe('Team SDD MCP Tool adapters', () => {
     const root = await createRoot();
     const service = createSddService({ root });
     await service.createDelivery({ id: 'DLV-001', title: 'Records', type: 'FEATURE_CHANGE' });
-    await service.decideDesign({ deliveryId: 'DLV-001', required: false, reason: 'Small change', approvedBy: 'reviewer' });
+    await service.decideDesign({ confirmation: 'cli-tty', deliveryId: 'DLV-001', required: false, reason: 'Small change', approvedBy: 'reviewer' });
     const reqPath = requirementPath(root, 'DLV-001');
     await mkdir(join(reqPath, '..'), { recursive: true });
     await writeFile(reqPath, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved');
-    await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
 
     const tools = createToolHandlers();
     await expect(tools.sdd_list({ root })).resolves.toMatchObject({

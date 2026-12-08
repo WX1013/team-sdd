@@ -212,6 +212,30 @@ exit 128
     });
   });
 
+  it('reports approval MCP tools granted automatic permission in project settings', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.init();
+    await createProjectAgentInstaller().sync({ root, agents: ['claude', 'codebuddy', 'codex'] });
+    await writeFile(join(root, '.claude/settings.local.json'), JSON.stringify({
+      permissions: { allow: ['Read', 'mcp__team-sdd__sdd_approve'] },
+    }));
+    await writeFile(join(root, '.codebuddy/settings.local.json'), JSON.stringify({
+      permissions: { allow: ['mcp__team_sdd__*'] },
+    }));
+    await mkdir(join(root, '.codex'));
+    await writeFile(join(root, '.codex/config.toml'), [
+      '[plugins."team-sdd@team-sdd-project".mcp_servers.team-sdd.tools.sdd_decide_design]',
+      'approval_mode = "approve"',
+    ].join('\n'));
+    const { findings } = await service.doctor();
+    expect(findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'APPROVAL_TOOL_AUTO_ALLOWED', artifact: '.claude/settings.local.json' }),
+      expect.objectContaining({ code: 'APPROVAL_TOOL_AUTO_ALLOWED', artifact: '.codebuddy/settings.local.json' }),
+      expect.objectContaining({ code: 'APPROVAL_TOOL_AUTO_ALLOWED', artifact: '.codex/config.toml' }),
+    ]));
+  });
+
   it('diagnoses non-Node check presets using their native project manifest instead of package.json', async () => {
     const root = await createRoot();
     const service = createSddService({ root });
@@ -294,7 +318,7 @@ exit 128
     const path = requirementPath(root, 'DLV-001');
     await mkdir(join(path, '..'), { recursive: true });
     await writeFile(path, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved scope');
-    await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'reviewer' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'reviewer' });
 
     await expect(service.inspect({ deliveryId: 'DLV-001' })).resolves.toMatchObject({
       delivery: { id: 'DLV-001' },

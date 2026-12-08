@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli.js';
 import { buildWorkspaceSnapshot, readDeliveryMarkdownFile, renderUiHtml, startUiServer } from '../src/ui/index.js';
+import { LocalDeliveryRepository } from '../src/storage/local-repositories.js';
 import { createSddService } from '../src/workflow/service.js';
 
 const tempDirs: string[] = [];
@@ -25,6 +26,8 @@ describe('UI offline bundle', () => {
   it('renders zero-CDN self-contained HTML with valid JS syntax', () => {
     const html = renderUiHtml();
     expect(html).toContain('<!DOCTYPE html>');
+    expect(html).toContain('审批方式');
+    expect(html).toContain("value === 'host-permission' || value === 'cli-non-tty'");
     expect(html).not.toMatch(/<script[^>]+src=["']https?:/i);
     expect(html).not.toMatch(/<link[^>]+href=["']https?:/i);
 
@@ -78,8 +81,8 @@ describe('UI read-model', () => {
       '# 灰度开关需求\n\n## 来源\n运营需求\n\n## 范围\n- 编号：REQ-101\n- 编号：REQ-102\n\n## 需求基线\n已冻结。\n',
       'utf8',
     );
-    await service.approve({ deliveryId: 'DLV-002', artifact: 'requirement', approvedBy: '张产品' });
-    await service.decideDesign({ deliveryId: 'DLV-002', required: false, reason: '纯配置开关无需设计', approvedBy: '李架构' });
+    await service.approve({ confirmation: 'host-permission', deliveryId: 'DLV-002', artifact: 'requirement', approvedBy: '张产品' });
+    await service.decideDesign({ confirmation: 'cli-tty', deliveryId: 'DLV-002', required: false, reason: '纯配置开关无需设计', approvedBy: '李架构' });
     await service.submitArtifact({ deliveryId: 'DLV-002', kind: 'requirement' });
     await service.createSpecPack({
       deliveryId: 'DLV-002',
@@ -121,7 +124,11 @@ describe('UI read-model', () => {
     const d2 = snapshot.deliveries.find((d) => d.id === 'DLV-002')!;
     expect(d2.simpleStatus.key).toBe('in_progress');
     expect(d2.requirement.approval?.valid).toBe(true);
-    expect(d2.requirement.approval?.by).toBe('张产品');
+    expect(d2.requirement.approval).toMatchObject({ by: '张产品', confirmation: 'host-permission' });
+    expect(d2.designDecision).toMatchObject({ by: '李架构', confirmation: 'cli-tty' });
+    expect(d2.events).toContainEqual(expect.objectContaining({
+      type: 'requirement.approved', detail: expect.stringContaining('host-permission'), tone: 'warning',
+    }));
     expect(d2.design.status).toBe('skipped');
     expect(d2.specs).toHaveLength(1);
     expect(d2.specs[0]!.reqs).toEqual(['REQ-101', 'REQ-102']);
@@ -131,6 +138,27 @@ describe('UI read-model', () => {
     expect(d2.specs[0]!.check.tests).toBe('pass');
     expect(d2.markdownFiles.map((f) => f.path)).toContain('sdd/deliveries/DLV-002/specs/SP-001/plan.md');
     expect(d2.events.length).toBeGreaterThan(0);
+  });
+
+  it('exposes one group approval for multiple Spec documents', async () => {
+    const root = await makeTempWorkspace();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Records', type: 'FEATURE_CHANGE' });
+    const path = join(root, 'sdd/deliveries', deliveryId);
+    const repository = new LocalDeliveryRepository(root);
+    const delivery = await repository.read(deliveryId);
+    await repository.save({ ...delivery, state: 'SPEC' });
+    for (const id of ['SP-001', 'SP-002']) await service.createSpecPack({ deliveryId, id, title: id });
+    await service.approve({ deliveryId, artifact: 'spec', approvedBy: 'Reviewer', confirmation: 'cli-tty' });
+
+    const current = (await buildWorkspaceSnapshot(root)).deliveries[0]!;
+    expect(current.specApproval).toMatchObject({ by: 'Reviewer', confirmation: 'cli-tty', valid: true });
+    const specs = current.markdownFiles.filter((file) => file.name === 'spec.md');
+    expect(specs.map((file) => file.approval)).toEqual([null, null]);
+
+    await writeFile(join(path, 'specs/SP-002/spec.md'), '# Changed');
+    const stale = (await buildWorkspaceSnapshot(root)).deliveries[0]!;
+    expect(stale.specApproval?.valid).toBe(false);
   });
 
   it('reads delivery markdown safely and rejects traversal, non-md, cross-delivery, and symlink paths', async () => {

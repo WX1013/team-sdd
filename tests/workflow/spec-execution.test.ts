@@ -24,11 +24,11 @@ async function createRoot(): Promise<string> {
 async function setupExecution(service: ReturnType<typeof createSddService>, root: string, { submit = true, secondSpec = false } = {}): Promise<void> {
   await service.createDelivery({ id: 'DLV-001', title: 'Records', type: 'FEATURE_CHANGE' });
   await service.selectExecution({ deliveryId: 'DLV-001', method: 'native', delegation: 'inline', selectedBy: 'developer' });
-  await service.decideDesign({ deliveryId: 'DLV-001', required: false, reason: 'Small change', approvedBy: 'reviewer' });
+  await service.decideDesign({ confirmation: 'cli-tty', deliveryId: 'DLV-001', required: false, reason: 'Small change', approvedBy: 'reviewer' });
   const requirement = requirementPath(root, 'DLV-001');
   await mkdir(join(requirement, '..'), { recursive: true });
   await writeFile(requirement, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved');
-  await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
+  await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
   await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'requirement' });
   await service.createSpecPack({ deliveryId: 'DLV-001', id: 'SP-001', title: 'Records', acceptanceCriteria: ['AC-001'] });
   const directory = specDirectory(root, 'DLV-001', 'SP-001');
@@ -37,7 +37,7 @@ async function setupExecution(service: ReturnType<typeof createSddService>, root
     await service.createSpecPack({ deliveryId: 'DLV-001', id: 'SP-002', title: 'More records', acceptanceCriteria: ['AC-001'] });
     await writeFile(join(specDirectory(root, 'DLV-001', 'SP-002'), 'spec.md'), validSpec);
   }
-  await service.approve({ deliveryId: 'DLV-001', artifact: 'spec', approvedBy: 'wangxin' });
+  await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'spec', approvedBy: 'wangxin' });
   if (submit) await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'spec', specId: 'SP-001' });
 }
 
@@ -52,16 +52,16 @@ describe('Spec execution submission', () => {
     const deliveryId = 'DLV-001';
     await service.createDelivery({ id: deliveryId, title: 'Feature', type: 'FEATURE_CHANGE' });
     const start = await service.events({ deliveryId });
-    await expect(service.approve({ deliveryId, artifact: 'check' as never, approvedBy: 'reviewer' })).rejects.toMatchObject({ code: 'APPROVAL_ARTIFACT_INVALID' });
-    await expect(service.approve({ deliveryId, artifact: 'requirement', approvedBy: ' ' })).rejects.toMatchObject({ code: 'APPROVER_REQUIRED' });
-    await expect(service.approve({ deliveryId, artifact: 'spec', approvedBy: 'reviewer' })).rejects.toMatchObject({ code: 'SPEC_PACK_MISSING' });
+    await expect(service.approve({ confirmation: 'cli-tty', deliveryId, artifact: 'check' as never, approvedBy: 'reviewer' })).rejects.toMatchObject({ code: 'APPROVAL_ARTIFACT_INVALID' });
+    await expect(service.approve({ confirmation: 'cli-tty', deliveryId, artifact: 'requirement', approvedBy: ' ' })).rejects.toMatchObject({ code: 'APPROVER_REQUIRED' });
+    await expect(service.approve({ confirmation: 'cli-tty', deliveryId, artifact: 'spec', approvedBy: 'reviewer' })).rejects.toMatchObject({ code: 'SPEC_PACK_MISSING' });
     await expect(service.events({ deliveryId })).resolves.toEqual(start);
-    await service.decideDesign({ deliveryId, required: true, reason: 'Needs design', approvedBy: 'reviewer' });
+    await service.decideDesign({ confirmation: 'cli-tty', deliveryId, required: true, reason: 'Needs design', approvedBy: 'reviewer' });
     await writeFile(requirementPath(root, deliveryId), '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved');
-    await service.approve({ deliveryId, artifact: 'requirement', approvedBy: 'reviewer' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId, artifact: 'requirement', approvedBy: 'reviewer' });
     await service.submitArtifact({ deliveryId, kind: 'requirement' });
     const design = await service.events({ deliveryId });
-    await expect(service.decideDesign({ deliveryId, required: false, reason: 'Too late', approvedBy: 'reviewer' })).rejects.toMatchObject({ code: 'DESIGN_DECISION_NOT_ALLOWED' });
+    await expect(service.decideDesign({ confirmation: 'cli-tty', deliveryId, required: false, reason: 'Too late', approvedBy: 'reviewer' })).rejects.toMatchObject({ code: 'DESIGN_DECISION_NOT_ALLOWED' });
     await expect(service.events({ deliveryId })).resolves.toEqual(design);
   });
 
@@ -177,16 +177,16 @@ describe('Spec execution submission', () => {
     const requirement = requirementPath(root, 'DLV-001');
     await mkdir(join(requirement, '..'), { recursive: true });
     await writeFile(requirement, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved');
-    await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
     await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'requirement' });
     await writeFile(designPath(root, 'DLV-001'), validDesign);
-    await service.approve({ deliveryId: 'DLV-001', artifact: 'design', approvedBy: 'wangxin' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'design', approvedBy: 'wangxin' });
     await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'design' });
     await service.createSpecPack({ deliveryId: 'DLV-001', id: 'SP-001', title: 'Records', acceptanceCriteria: ['AC-001'] });
     await service.selectExecution({ deliveryId: 'DLV-001', method: 'native', delegation: 'inline', selectedBy: 'developer' });
     const directory = specDirectory(root, 'DLV-001', 'SP-001');
     await writeFile(join(directory, 'spec.md'), validSpec);
-    await service.approve({ deliveryId: 'DLV-001', artifact: 'spec', approvedBy: 'wangxin' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'spec', approvedBy: 'wangxin' });
     await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'spec', specId: 'SP-001' });
     await writeFile(join(directory, 'plan.md'), validPlan);
     await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'plan', specId: 'SP-001' });
@@ -205,7 +205,7 @@ describe('Spec execution submission', () => {
     const deliveryCheckIndex = events.findIndex((event) => event.type === 'delivery.transitioned' && event.previousState === 'EXECUTION' && event.nextState === 'CHECK');
     expect(deliveryCheckIndex).toBeGreaterThan(specDoneIndex);
     await expect(service.verifyRepository({ mode: 'ci' })).resolves.toEqual({ ok: true, findings: [] });
-    await expect(service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'reviewer' })).rejects.toMatchObject({ code: 'APPROVAL_NOT_ALLOWED' });
+    await expect(service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'reviewer' })).rejects.toMatchObject({ code: 'APPROVAL_NOT_ALLOWED' });
     await writeFile(join(root, 'sdd/deliveries/DLV-001/check.md'), '# Changed after completion');
     await expect(service.verifyRepository({ mode: 'hook' })).resolves.toMatchObject({
       ok: false, findings: expect.arrayContaining([expect.objectContaining({ code: 'DELIVERY_CHECK_RECORD_STALE' })]),

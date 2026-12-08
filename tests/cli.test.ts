@@ -1,9 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli.js';
-import { requirementPath } from '../src/artifacts/artifact-store.js';
+import { defaultProjectConfig, writeProjectConfig } from '../src/config/project-config.js';
+import { requirementPath, sha256 } from '../src/artifacts/artifact-store.js';
 import { createSddService } from '../src/workflow/service.js';
 
 const roots: string[] = [];
@@ -19,6 +21,62 @@ afterEach(async () => {
 });
 
 describe('sdd CLI', () => {
+  it('requires the hash prefix in a TTY and defaults to the Git identity', async () => {
+    const root = await createRoot();
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    execFileSync('git', ['config', 'user.name', 'Git Reviewer'], { cwd: root });
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Records', type: 'FEATURE_CHANGE' });
+    const path = requirementPath(root, deliveryId);
+    await writeFile(path, '# Requirement');
+    const prefix = sha256('# Requirement').slice(7);
+    const args = ['approve', deliveryId, 'requirement', '--yes'];
+    await expect(runCli(args, root, { isInteractive: true, prompt: async () => 'wrong' })).resolves.toMatchObject({
+      exitCode: 1, stderr: expect.stringContaining('APPROVAL_DECLINED'),
+    });
+    await expect(runCli(args, root, { isInteractive: true, prompt: async (message) => {
+      expect(message).toContain(path);
+      expect(message).toContain(prefix.slice(0, 8));
+      return prefix.slice(0, 6);
+    } })).resolves.toMatchObject({ exitCode: 0 });
+    expect((await service.getStatus({ deliveryId })).delivery.approvals.requirement).toMatchObject({
+      confirmation: 'cli-tty', approvedBy: 'Git Reviewer',
+    });
+    expect((await runCli(['inspect', deliveryId], root)).stdout).toContain('requirement: current · Git Reviewer · cli-tty (strong)');
+  });
+
+  it('requires --yes outside a TTY and honors the minimum strength for both commands', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Records', type: 'FEATURE_CHANGE' });
+    await writeFile(requirementPath(root, deliveryId), '# Requirement');
+    const approve = ['approve', deliveryId, 'requirement', '--by', 'Reviewer'];
+    const decide = ['design', 'decide', deliveryId, '--by', 'Reviewer', '--required', 'false', '--reason', 'Reviewed'];
+    const dependencies = { isInteractive: false };
+    for (const args of [approve, decide]) {
+      await expect(runCli(args, root, dependencies)).resolves.toMatchObject({
+        exitCode: 1, stderr: expect.stringContaining('APPROVAL_CONFIRMATION_REQUIRED'),
+      });
+      await expect(runCli([...args, '--yes'], root, dependencies)).resolves.toMatchObject({
+        exitCode: 1, stderr: expect.stringContaining('APPROVAL_CONFIRMATION_TOO_WEAK'),
+      });
+    }
+    expect(await service.events({ deliveryId })).toHaveLength(1);
+    await writeProjectConfig(root, { ...defaultProjectConfig, approval: { minimumConfirmation: 'weak' } });
+    for (const args of [approve, decide]) {
+      await expect(runCli([...args, '--yes'], root, dependencies)).resolves.toMatchObject({ exitCode: 0 });
+    }
+    const { delivery } = await service.getStatus({ deliveryId });
+    expect(delivery.approvals.requirement?.confirmation).toBe('cli-non-tty');
+    expect(delivery.design?.confirmation).toBe('cli-non-tty');
+    await writeProjectConfig(root, { ...defaultProjectConfig, approval: { minimumConfirmation: 'strong' } });
+    for (const args of [approve, decide]) {
+      await expect(runCli([...args, '--yes'], root, dependencies)).resolves.toMatchObject({
+        exitCode: 1, stderr: expect.stringContaining('APPROVAL_CONFIRMATION_TOO_WEAK'),
+      });
+    }
+  });
+
   it('creates a numbered Delivery and resolves read-only commands without an ID', async () => {
     const root = await createRoot();
     const result = await runCli(['new', '--title', 'Records', '--type', 'APPLICATION_INIT'], root);
@@ -73,11 +131,11 @@ describe('sdd CLI', () => {
     const root = await createRoot();
     const service = createSddService({ root });
     await service.createDelivery({ id: 'DLV-001', title: 'Records', type: 'FEATURE_CHANGE' });
-    await service.decideDesign({ deliveryId: 'DLV-001', required: false, reason: 'Small change', approvedBy: 'reviewer' });
+    await service.decideDesign({ confirmation: 'cli-tty', deliveryId: 'DLV-001', required: false, reason: 'Small change', approvedBy: 'reviewer' });
     const path = requirementPath(root, 'DLV-001');
     await mkdir(join(path, '..'), { recursive: true });
     await writeFile(path, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved');
-    await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
     await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'requirement' });
 
     const created = await runCli(['spec', 'create', 'DLV-001', 'SP-001', '--title', 'Records'], root);
@@ -138,7 +196,10 @@ describe('sdd CLI', () => {
     await runCli(['new', 'DLV-001', '--title', 'Records', '--type', 'FEATURE_CHANGE'], root);
 
     const assessment = await runCli(['design', 'assess', 'DLV-001', '--impact', 'public_api_change', '--reason', 'Adds endpoint'], root);
-    const decision = await runCli(['design', 'decide', 'DLV-001', '--required', 'true', '--reason', 'Human reviewed', '--by', 'reviewer'], root);
+    const decision = await runCli(['design', 'decide', 'DLV-001', '--required', 'true', '--reason', 'Human reviewed', '--by', 'reviewer'], root, {
+      isInteractive: true,
+      prompt: async (message) => message.match(/SHA-256: ([a-f0-9]{6})/)![1]!,
+    });
 
     expect(assessment.stdout).toContain('Design recommendation: RECOMMENDED');
     expect(decision.stdout).toContain('Recorded human Design decision');
@@ -218,11 +279,11 @@ describe('sdd CLI', () => {
     const root = await createRoot();
     const service = createSddService({ root });
     await service.createDelivery({ id: 'DLV-001', title: 'Records', type: 'FEATURE_CHANGE' });
-    await service.decideDesign({ deliveryId: 'DLV-001', required: false, reason: 'Small change', approvedBy: 'reviewer' });
+    await service.decideDesign({ confirmation: 'cli-tty', deliveryId: 'DLV-001', required: false, reason: 'Small change', approvedBy: 'reviewer' });
     const path = requirementPath(root, 'DLV-001');
     await mkdir(join(path, '..'), { recursive: true });
     await writeFile(path, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved');
-    await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
     await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'requirement' });
     await service.createSpecPack({ deliveryId: 'DLV-001', id: 'SP-001', title: 'Records', acceptanceCriteria: ['AC-001'] });
 

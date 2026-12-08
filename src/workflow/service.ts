@@ -5,15 +5,16 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ArtifactStore, deliveryDirectory, sha256, type ArtifactKind } from '../artifacts/artifact-store.js';
 import { auditDelivery, auditRepository } from '../audit/repository-audit.js';
 import type { AuditFinding, AuditResult } from '../audit/types.js';
-import { checkPresetNames, checkPresets, defaultProjectConfig, detectCheckPreset, detectProjectCheckPresets, gradleWrapperFile, initializeProjectConfig, projectCheckManifests, readProjectConfig, writeProjectConfig, type CheckPreset, type InitializedChecks, type ProjectConfig, type ProjectExecutionStrategy } from '../config/project-config.js';
+import { checkPresetNames, checkPresets, defaultMinimumConfirmation, defaultProjectConfig, detectCheckPreset, detectProjectCheckPresets, gradleWrapperFile, initializeProjectConfig, projectCheckManifests, readProjectConfig, writeProjectConfig, type CheckPreset, type InitializedChecks, type ProjectConfig, type ProjectExecutionStrategy } from '../config/project-config.js';
 import { DomainError } from '../domain/errors.js';
 import { transitionDelivery } from '../domain/transitions.js';
-import { designImpacts, parseDeliveryId, parseSpecId, type ApprovalArtifact, type DeliveryId, type DeliveryMetadata, type DeliveryType, type DesignDecision, type DesignImpact, type ExecutionMethod, type ExecutionDelegation, type SpecId, type SpecSummary, type WorkflowEvent } from '../domain/types.js';
+import { approvalConfirmations, meetsMinimumConfirmation, type Approval, type ApprovalConfirmation, designImpacts, parseDeliveryId, parseSpecId, type ApprovalArtifact, type DeliveryId, type DeliveryMetadata, type DeliveryType, type DesignDecision, type DesignImpact, type ExecutionMethod, type ExecutionDelegation, type SpecId, type SpecSummary, type WorkflowEvent } from '../domain/types.js';
 import { evaluateDesignGate, evaluateRequirementGate } from '../gates/requirements.js';
 import { evaluateCheckGate, evaluateDeliveryCheckGate, evaluatePlanGate, evaluateSpecGate } from '../gates/specs.js';
 import type { GateFinding, GateResult } from '../gates/types.js';
 import { inspectGitHook, installGitHook } from '../integrations/git-hook.js';
 import { agentNames, createProjectAgentInstaller, hasTeamSddClaudeGuardHook, type AgentName, type AgentSelection } from '../agents/index.js';
+import { projectApprovalAutoAllowPaths } from '../agents/approval-permissions.js';
 import { resolveActivity, type Activity } from '../runtime/next-context.js';
 import { executionMethods, executionDelegations } from '../domain/types.js';
 import { reviewCapabilityFor, type AgentCapabilities } from '../runtime/capabilities.js';
@@ -31,9 +32,22 @@ export type CreateDeliveryInput = {
   type: DeliveryType;
 };
 export type AssessDesignInput = DeliveryRef & { impacts: readonly DesignImpact[]; reason: string };
-export type DecideDesignInput = DeliveryRef & { required: boolean; reason: string; approvedBy: string };
+export type DecideDesignInput = DeliveryRef & { required: boolean; reason: string; approvedBy: string; confirmation: ApprovalConfirmation };
 export type SelectExecutionInput = DeliveryRef & { method: ExecutionMethod; delegation: ExecutionDelegation; selectedBy: string; reason?: string };
-export type ApproveInput = DeliveryRef & { artifact: ApprovalArtifact; approvedBy: string };
+export type ApprovalRef = DeliveryRef & { artifact: ApprovalArtifact };
+export type ApproveInput = ApprovalRef & {
+  approvedBy: string;
+  confirmation: ApprovalConfirmation;
+  expectedHash?: Approval['hash'];
+};
+export type ApprovalPreview = ApprovalRef & {
+  hash: Approval['hash'];
+  paths: string[];
+  deliveryTitle: string;
+  state: DeliveryMetadata['state'];
+  existing?: Approval;
+  existingCurrent: boolean;
+};
 export type CommandResult = { ok: true };
 export type InitResult = CommandResult & { checks: InitializedChecks };
 export type CreateDeliveryResult = CommandResult & { deliveryId: DeliveryId };
@@ -110,6 +124,7 @@ export type SddService = {
   createSpecPack(input: CreateSpecPackInput): Promise<CommandResult>;
   listDeliveries(): Promise<ListDeliveriesResult>;
   getStatus(input: Partial<DeliveryRef>): Promise<StatusResult>;
+  previewApproval(input: ApprovalRef): Promise<ApprovalPreview>;
   approve(input: ApproveInput): Promise<CommandResult>;
   submitArtifact(input: SubmitArtifactInput): Promise<SubmissionResult>;
   getNext(input: Partial<DeliveryRef> & { capabilities?: Partial<AgentCapabilities> }): Promise<NextResult>;
@@ -252,6 +267,31 @@ export function createSddService({ root, nodeVersion = process.versions.node }: 
       }
       throw error;
     }
+  }
+
+  async function requireApprovalConfirmation(confirmation: ApprovalConfirmation): Promise<void> {
+    if (!approvalConfirmations.includes(confirmation)) {
+      throw new DomainError('APPROVAL_CONFIRMATION_REQUIRED', 'A supported approval confirmation method is required.');
+    }
+    const minimum = (await getProjectConfigOrDefault()).approval?.minimumConfirmation ?? defaultMinimumConfirmation;
+    if (!meetsMinimumConfirmation(confirmation, minimum)) {
+      const alternatives = minimum === 'strong' ? 'an MCP confirmation form or an interactive terminal' : 'an MCP confirmation form, host permission prompt, or interactive terminal';
+      throw new DomainError('APPROVAL_CONFIRMATION_TOO_WEAK', `The project requires ${minimum} confirmation. Use ${alternatives}.`);
+    }
+  }
+
+  async function approvalSnapshot(delivery: DeliveryMetadata, artifact: ApprovalArtifact) {
+    if (artifact !== 'requirement' && artifact !== 'design' && artifact !== 'spec') {
+      throw new DomainError('APPROVAL_ARTIFACT_INVALID', 'Approve only requirement, design, or spec artifacts.');
+    }
+    if (delivery.state === 'DONE') throw new DomainError('APPROVAL_NOT_ALLOWED', 'A completed Delivery cannot be reapproved.');
+    if (artifact === 'spec' && delivery.specs.length === 0) {
+      throw new DomainError('SPEC_PACK_MISSING', 'Create at least one Spec Pack before approving the Spec set.');
+    }
+    const reference = { deliveryId: delivery.id, kind: artifact };
+    return artifact === 'spec'
+      ? { hash: await artifacts.hashSpecSet(delivery), paths: delivery.specs.map(({ id }) => artifacts.path({ ...reference, specId: id })) }
+      : { hash: await artifacts.hash(reference), paths: [artifacts.path(reference)] };
   }
 
   async function evaluate(delivery: DeliveryMetadata): Promise<VerificationResult> {
@@ -439,16 +479,18 @@ function errorMessage(error: unknown): string {
       if (!input.reason.trim() || !input.approvedBy.trim()) {
         throw new DomainError('DESIGN_DECISION_INVALID', 'A human Design decision requires a reason and approver');
       }
-      const updated: DeliveryMetadata = {
-        ...delivery,
-        design: { required: input.required, reason: input.reason.trim() },
+      await requireApprovalConfirmation(input.confirmation);
+      const decision = {
+        required: input.required, reason: input.reason.trim(), approvedBy: input.approvedBy.trim(),
+        confirmation: input.confirmation,
       };
+      const updated: DeliveryMetadata = { ...delivery, design: decision };
       await deliveries.save(updated);
       await events.append({
         type: 'design.decided',
         deliveryId: delivery.id,
         occurredAt: new Date().toISOString(),
-        metadata: { required: input.required, reason: input.reason.trim(), approvedBy: input.approvedBy.trim(), actorType: 'human' },
+        metadata: { ...decision, actorType: 'human' },
       });
       return { ok: true };
     }),
@@ -508,29 +550,46 @@ function errorMessage(error: unknown): string {
       return { delivery: await getDelivery(await resolveDeliveryId(input.deliveryId)) };
     },
 
+    async previewApproval(input): Promise<ApprovalPreview> {
+      const delivery = await getDelivery(input.deliveryId);
+      const { hash, paths } = await approvalSnapshot(delivery, input.artifact);
+      const existing = delivery.approvals[input.artifact];
+      const existingCurrent = existing !== undefined && (existing.hash === hash ||
+        (input.artifact === 'spec' && await artifacts.hasCurrentSpecSetHash(delivery, existing.hash)));
+      return {
+        deliveryId: input.deliveryId, artifact: input.artifact, hash, paths, deliveryTitle: delivery.title, state: delivery.state,
+        ...(existing && { existing }), existingCurrent,
+      };
+    },
+
     approve: deliveryMutation(async (input: ApproveInput): Promise<CommandResult> => {
       const delivery = await getDelivery(input.deliveryId);
-      if (input.artifact !== 'requirement' && input.artifact !== 'design' && input.artifact !== 'spec') {
-        throw new DomainError('APPROVAL_ARTIFACT_INVALID', 'Approve only requirement, design, or spec artifacts.');
-      }
       const approvedBy = input.approvedBy.trim();
       if (!approvedBy) throw new DomainError('APPROVER_REQUIRED', 'A non-blank human approver is required.');
-      if (delivery.state === 'DONE') throw new DomainError('APPROVAL_NOT_ALLOWED', 'A completed Delivery cannot be reapproved.');
-      if (input.artifact === 'spec' && delivery.specs.length === 0) {
-        throw new DomainError('SPEC_PACK_MISSING', 'Create at least one Spec Pack before approving the Spec set.');
+      await requireApprovalConfirmation(input.confirmation);
+      let snapshot;
+      try {
+        snapshot = await approvalSnapshot(delivery, input.artifact);
+      } catch (error) {
+        if (input.expectedHash && error instanceof DomainError && ['ARTIFACT_MISSING', 'SPEC_PACK_MISSING'].includes(error.code)) {
+          throw new DomainError('APPROVAL_HASH_CHANGED', 'The artifact changed after preview. Review the current version and confirm again.');
+        }
+        throw error;
       }
-      const hash = input.artifact === 'spec'
-        ? await artifacts.hashSpecSet(delivery)
-        : await artifacts.hash({ deliveryId: delivery.id, kind: input.artifact });
+      const { hash } = snapshot;
+      if (input.expectedHash !== undefined && input.expectedHash !== hash) {
+        throw new DomainError('APPROVAL_HASH_CHANGED', 'The artifact changed after preview. Review the current version and confirm again.');
+      }
       delivery.approvals[input.artifact] = {
         artifact: input.artifact,
         hash,
         actorType: 'human',
         approvedBy,
         approvedAt: new Date().toISOString(),
+        confirmation: input.confirmation,
       };
       await deliveries.save(delivery);
-      await events.append({ type: `${input.artifact}.approved`, deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { approvedBy, hash } });
+      await events.append({ type: `${input.artifact}.approved`, deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { approvedBy, hash, confirmation: input.confirmation } });
       return { ok: true };
     }),
 
@@ -772,6 +831,15 @@ function errorMessage(error: unknown): string {
             ));
           }
         }
+      }
+
+      for (const path of await projectApprovalAutoAllowPaths(root)) {
+        findings.push(diagnosticFinding(
+          'APPROVAL_TOOL_AUTO_ALLOWED',
+          'Project settings include an automatic allow rule for a Team SDD approval tool.',
+          path,
+          'Remove the automatic allow rule and require a host permission prompt for the approval tool.',
+        ));
       }
 
       if (sharedInstalled || installedAgents.length > 0) {

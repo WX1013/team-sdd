@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { deliveryCheckPath, requirementPath } from '../../src/artifacts/artifact-store.js';
+import { defaultProjectConfig, writeProjectConfig } from '../../src/config/project-config.js';
 import { createSddService } from '../../src/workflow/service.js';
 
 const roots: string[] = [];
@@ -18,6 +19,51 @@ afterEach(async () => {
 });
 
 describe('Team SDD workflow service', () => {
+  it('binds approval to the previewed hash and records how it was confirmed', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Records', type: 'FEATURE_CHANGE' });
+    const path = requirementPath(root, deliveryId);
+    const request = { deliveryId, artifact: 'requirement', approvedBy: 'Reviewer', confirmation: 'elicitation' } as const;
+    await writeFile(path, '# Version one');
+    const preview = await service.previewApproval(request);
+    expect(preview).toMatchObject({ deliveryId, deliveryTitle: 'Records', state: 'REQUIREMENT', paths: [path], existingCurrent: false });
+    await writeFile(path, '# Version two');
+    await expect(service.approve({ ...request, expectedHash: preview.hash })).rejects.toMatchObject({ code: 'APPROVAL_HASH_CHANGED' });
+    expect((await service.getStatus({ deliveryId })).delivery.approvals).toEqual({});
+    const current = await service.previewApproval(request);
+    await service.approve({ ...request, expectedHash: current.hash });
+    await expect(service.previewApproval(request)).resolves.toMatchObject({ existingCurrent: true, existing: { confirmation: 'elicitation' } });
+    expect(await service.events({ deliveryId })).toContainEqual(expect.objectContaining({
+      type: 'requirement.approved', metadata: { approvedBy: 'Reviewer', hash: current.hash, confirmation: 'elicitation' },
+    }));
+  });
+
+  it.each([
+    ['weak', 'cli-non-tty', 'host-permission'],
+    ['medium', 'host-permission', 'cli-tty'],
+    ['strong', 'elicitation', 'cli-tty'],
+  ] as const)('enforces minimum %s for approval and Design decisions', async (minimumConfirmation, confirmation, decisionConfirmation) => {
+    const root = await createRoot();
+    await writeProjectConfig(root, { ...defaultProjectConfig, approval: { minimumConfirmation } });
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Records', type: 'FEATURE_CHANGE' });
+    await writeFile(requirementPath(root, deliveryId), '# Requirement');
+    const approval = { deliveryId, artifact: 'requirement', approvedBy: 'Reviewer' } as const;
+    const decision = { deliveryId, required: false, reason: 'Reviewed', approvedBy: 'Reviewer' };
+    const weaker = minimumConfirmation === 'strong' ? 'host-permission' : 'cli-non-tty';
+    if (minimumConfirmation !== 'weak') {
+      await expect(service.approve({ ...approval, confirmation: weaker })).rejects.toMatchObject({ code: 'APPROVAL_CONFIRMATION_TOO_WEAK' });
+      await expect(service.decideDesign({ ...decision, confirmation: weaker })).rejects.toMatchObject({ code: 'APPROVAL_CONFIRMATION_TOO_WEAK' });
+    }
+    await service.approve({ ...approval, confirmation });
+    await service.decideDesign({ ...decision, confirmation: decisionConfirmation });
+    expect((await service.getStatus({ deliveryId })).delivery.design).toMatchObject({ approvedBy: 'Reviewer', confirmation: decisionConfirmation });
+    expect(await service.events({ deliveryId })).toContainEqual(expect.objectContaining({
+      type: 'design.decided', metadata: expect.objectContaining({ confirmation: decisionConfirmation }),
+    }));
+  });
+
   it('allocates distinct IDs for simultaneous creates above existing numeric IDs', async () => {
     const root = await createRoot();
     const service = createSddService({ root });
@@ -76,7 +122,7 @@ describe('Team SDD workflow service', () => {
     await mkdir(join(path, '..'), { recursive: true });
     await writeFile(path, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved scope');
 
-    await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
 
     await expect(service.getStatus({ deliveryId: 'DLV-001' })).resolves.toMatchObject({
       delivery: { approvals: { requirement: { actorType: 'human', approvedBy: 'wangxin' } } },
@@ -120,7 +166,7 @@ describe('Team SDD workflow service', () => {
     const path = requirementPath(root, 'DLV-001');
     await mkdir(join(path, '..'), { recursive: true });
     await writeFile(path, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved scope');
-    await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
+    await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'wangxin' });
 
     await expect(service.submitArtifact({ deliveryId: 'DLV-001', kind: 'requirement' })).resolves.toMatchObject({
       advanced: true,
@@ -144,6 +190,7 @@ describe('Team SDD workflow service', () => {
     await service.createDelivery({ id: 'DLV-001', title: 'Records API', type: 'FEATURE_CHANGE' });
 
     await service.decideDesign({
+      confirmation: 'cli-tty',
       deliveryId: 'DLV-001', required: true, reason: 'Reviewed API impact', approvedBy: 'reviewer',
     });
 

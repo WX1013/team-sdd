@@ -51,16 +51,16 @@ it('records at most one execution selection across concurrent services', async (
 
 it('requires the selected method and a real review record, preserving Spec approvals during execution', async () => {
   const { root, service } = await setup();
-  await service.decideDesign({ deliveryId: 'DLV-001', required: false, reason: 'Existing architecture', approvedBy: 'developer' });
+  await service.decideDesign({ confirmation: 'cli-tty', deliveryId: 'DLV-001', required: false, reason: 'Existing architecture', approvedBy: 'developer' });
   const base = join(root, 'sdd/deliveries/DLV-001');
   await writeFile(join(base, 'requirement.md'), '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nBackend only\n\n## Baseline\n\nRecords');
-  await service.approve({ deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'developer' });
+  await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'requirement', approvedBy: 'developer' });
   await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'requirement' });
   await service.createSpecPack({ deliveryId: 'DLV-001', id: 'SP-001', title: 'Records API', acceptanceCriteria: ['AC-001'] });
   const pack = join(base, 'specs/SP-001');
   const spec = '# Spec\n\n## Goal\n\nRecords API\n\n## Requirement Sources\n\nBaseline\n\n## Scope\n\nBackend only\n\n## Out of Scope\n\nFrontend implementation\n\n## Acceptance Criteria\n\n- AC-001 Records endpoint\n\n## Dependencies\n\nNone\n\n## Constraints\n\n' + independentReviewClause + '\n\n## Expected Impact\n\nAPI';
   await writeFile(join(pack, 'spec.md'), spec);
-  await service.approve({ deliveryId: 'DLV-001', artifact: 'spec', approvedBy: 'developer' });
+  await service.approve({ confirmation: 'cli-tty', deliveryId: 'DLV-001', artifact: 'spec', approvedBy: 'developer' });
   await service.submitArtifact({ deliveryId: 'DLV-001', kind: 'spec', specId: 'SP-001' });
   await writeFile(join(pack, 'plan.md'), '# Plan\n\n### Task 1: Records\n\nAC-001\n\n#### Test\n\nEndpoint test\n\n#### Implementation\n\nImplement API\n\n#### Verification\n\nRun checks');
   const submitPlan = () => service.submitArtifact({ deliveryId: 'DLV-001', kind: 'plan', specId: 'SP-001' });
