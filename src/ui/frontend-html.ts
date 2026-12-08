@@ -1,7 +1,7 @@
 import { UI_CSS } from './frontend-css.js';
 import { UI_JS } from './frontend-js.js';
 
-export function renderUiHtml(): string {
+export function renderUiHtml(nonce?: string): string {
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -35,6 +35,7 @@ export function renderUiHtml(): string {
       </div>
     </header>
 
+    <div id="config-error" class="invalid-banner hidden" role="status"></div>
     <div class="workspace-main">
       <!-- LEVEL 1: Delivery Kanban Board -->
       <section id="view-overview" class="overview-view">
@@ -192,7 +193,7 @@ export function renderUiHtml(): string {
   </div>
 
   <div id="toast" class="toast floating-bar hidden"></div>
-  <script>${UI_JS}</script>
+  <script${nonce ? ' nonce="' + nonce + '"' : ''}>${UI_JS}</script>
 </body>
 </html>`;
 }

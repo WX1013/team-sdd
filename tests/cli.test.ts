@@ -21,6 +21,25 @@ afterEach(async () => {
 });
 
 describe('sdd CLI', () => {
+  it('reports active CI findings as information unless strict mode is selected', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    await service.init({ checksPreset: 'node' });
+    await service.createDelivery({ title: 'Draft', type: 'APPLICATION_INIT' });
+    await writeFile(join(root, 'package.json'), JSON.stringify({
+      scripts: { test: 'node -v', typecheck: 'node -v', build: 'node -v' },
+    }));
+    await expect(runCli(['verify', '--ci'], root)).resolves.toMatchObject({
+      exitCode: 0, stdout: expect.stringContaining('进行中（信息）'),
+    });
+    await expect(runCli(['verify', '--ci', '--strict-active'], root)).resolves.toMatchObject({
+      exitCode: 2, stderr: expect.stringContaining('阻塞'),
+    });
+    await expect(runCli(['verify', '--hook', '--strict-active'], root)).resolves.toMatchObject({
+      exitCode: 1, stderr: expect.stringContaining('--strict-active requires --ci'),
+    });
+  });
+
   it('requires the hash prefix in a TTY and defaults to the Git identity', async () => {
     const root = await createRoot();
     execFileSync('git', ['init', '-q'], { cwd: root });

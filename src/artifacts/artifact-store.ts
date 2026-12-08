@@ -115,8 +115,13 @@ export class ArtifactStore {
     await assertProjectPath(this.root, path, 'file');
     await mkdir(join(path, '..'), { recursive: true });
     await assertProjectPath(this.root, path, 'file');
-    const criteria = acceptanceCriteria.length === 0 ? '- AC-001' : acceptanceCriteria.map((criterion) => `- ${criterion}`).join('\n');
-    const dependencyList = dependencies.length ? dependencies.map((id) => `- ${parseSpecId(id)}`).join('\n') : 'None';
-    await writeFile(path, `# Spec\n\n## Goal\n\n\n## Requirement Sources\n\n\n## Scope\n\n\n## Out of Scope\n\n\n## Acceptance Criteria\n\n${criteria}\n\n## Dependencies\n\n${dependencyList}\n\n## Constraints\n\n${independentReviewClause}\n\n## Expected Impact\n\n`, { encoding: 'utf8', flag: 'wx' });
+    await writeFile(path, renderInitialSpec(acceptanceCriteria, dependencies), { encoding: 'utf8', flag: 'wx' });
   }
+}
+
+
+export function renderInitialSpec(acceptanceCriteria: readonly string[], dependencies: readonly SpecId[]): string {
+  const criteria = acceptanceCriteria.map((criterion) => `- ${criterion}`).join('\n');
+  const dependencyList = dependencies.length ? dependencies.map((id) => `- ${parseSpecId(id)}`).join('\n') : 'None';
+  return `# Spec\n\n## Goal\n\n\n## Requirement Sources\n\n\n## Scope\n\n\n## Out of Scope\n\n\n## Acceptance Criteria\n\n${criteria}\n\n## Dependencies\n\n${dependencyList}\n\n## Constraints\n\n${independentReviewClause}\n\n## Expected Impact\n\n`;
 }

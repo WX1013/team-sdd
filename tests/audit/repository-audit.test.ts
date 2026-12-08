@@ -1,7 +1,7 @@
 import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { requirementPath } from '../../src/artifacts/artifact-store.js';
 import { defaultProjectConfig, writeProjectConfig } from '../../src/config/project-config.js';
 import { LocalDeliveryRepository } from '../../src/storage/local-repositories.js';
@@ -27,6 +27,31 @@ afterEach(async () => {
 });
 
 describe('read-only repository audit', () => {
+  it('reports an interrupted metadata save and repairs only the recorded operation', async () => {
+    const root = await createRoot();
+    const service = await createDelivery(root);
+    const deliveryId = 'DLV-001';
+    const requirement = requirementPath(root, deliveryId);
+    await writeFile(requirement, '# Requirement\n\n## Source\n\nPRD\n\n## Scope\n\nRecords\n\n## Baseline\n\nApproved.');
+    await service.approve({ confirmation: 'cli-tty', deliveryId, artifact: 'requirement', approvedBy: 'reviewer' });
+    const save = vi.spyOn(LocalDeliveryRepository.prototype, 'save').mockRejectedValueOnce(new Error('interrupted'));
+    try {
+      await expect(service.submitArtifact({ deliveryId, kind: 'requirement' })).rejects.toThrow('interrupted');
+    } finally {
+      save.mockRestore();
+    }
+    const history = await service.events({ deliveryId });
+    await expect(service.verifyRepository({ mode: 'hook' })).resolves.toMatchObject({
+      ok: false, findings: [expect.objectContaining({ code: 'WORKFLOW_WRITE_INTERRUPTED', nextStep: expect.stringContaining('repair DLV-001 --apply') })],
+    });
+    await expect(service.getStatus({ deliveryId })).resolves.toMatchObject({ delivery: { state: 'REQUIREMENT' } });
+    await expect(service.repair({ deliveryId })).resolves.toMatchObject({ applied: false, actions: expect.arrayContaining(['Reconcile delivery.yaml with the recorded workflow operation.']) });
+    await service.repair({ deliveryId, apply: true });
+    await expect(service.getStatus({ deliveryId })).resolves.toMatchObject({ delivery: { state: 'DESIGN' } });
+    await expect(service.verifyRepository({ mode: 'hook' })).resolves.toEqual({ ok: true, findings: [] });
+    await expect(service.events({ deliveryId })).resolves.toEqual(history);
+  });
+
   it('rejects a completed snapshot with missing required artifacts and approvals', async () => {
     const root = await createRoot();
     const service = await createDelivery(root);
@@ -196,11 +221,28 @@ describe('read-only repository audit', () => {
     const service = await createDelivery(root);
     await service.createDelivery({ id: 'DLV-002', title: 'Accounts', type: 'APPLICATION_INIT' });
 
+    await writeFile(join(root, 'package.json'), JSON.stringify({ scripts: {
+      test: 'node -v', typecheck: 'node -v', build: 'node -v',
+    } }));
     const result = await service.verifyRepository({ mode: 'ci' });
 
-    expect(result).toMatchObject({ ok: false });
-    expect(result.findings.filter(({ code }) => code === 'REQUIREMENT_ARTIFACT_MISSING')).toHaveLength(2);
-    expect(result.findings.filter(({ code }) => code === 'REQUIREMENT_APPROVAL_MISSING')).toHaveLength(2);
+    expect(result).toMatchObject({ ok: true });
+    for (const code of ['REQUIREMENT_ARTIFACT_MISSING', 'REQUIREMENT_APPROVAL_MISSING']) {
+      const matching = result.findings.filter((entry) => entry.code === code);
+      expect(matching).toHaveLength(2);
+      expect(matching.every((entry) => entry.severity === 'info')).toBe(true);
+    }
+    await expect(service.verifyRepository({ mode: 'ci', strictActive: true })).resolves.toMatchObject({
+      ok: false,
+      findings: expect.arrayContaining([expect.objectContaining({ code: 'REQUIREMENT_ARTIFACT_MISSING', severity: 'error' })]),
+    });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ scripts: {
+      test: 'node -e "process.exit(17)"', typecheck: 'node -v', build: 'node -v',
+    } }));
+    await expect(service.verifyRepository({ mode: 'ci' })).resolves.toMatchObject({
+      ok: false,
+      findings: expect.arrayContaining([expect.objectContaining({ code: 'CI_CHECK_FAILED', severity: 'error' })]),
+    });
   });
 
   it('reports an event whose Delivery ID does not match its log', async () => {

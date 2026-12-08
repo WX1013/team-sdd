@@ -38,6 +38,8 @@ export const specCreateInputSchema = deliveryInputSchema.extend({
   dependencies: z.array(specIdSchema).optional(),
   acceptanceCriteria: z.array(z.string().regex(/^AC-\d+$/)).optional(),
 }).strict();
+export const specUpdateInputSchema = specCreateInputSchema.partial({ title: true });
+export const specRemoveInputSchema = deliveryInputSchema.extend({ id: specIdSchema }).strict();
 export const templateInputSchema = deliveryInputSchema.extend({
   kind: z.enum(['requirement', 'design', 'spec', 'plan', 'check']),
   specId: specIdSchema.optional(),
@@ -102,6 +104,14 @@ export function createToolHandlers({ confirm = async () => ({ status: 'unsupport
     async sdd_spec_create(input: unknown): Promise<ToolResult<unknown>> {
       const parsed = parse(specCreateInputSchema, input); if ('ok' in parsed) return parsed;
       try { const { root, ...request } = parsed; return { ok: true, data: await createSddService({ root }).createSpecPack(request) }; } catch (error) { return toolError(error); }
+    },
+    async sdd_spec_update(input: unknown): Promise<ToolResult<unknown>> {
+      const parsed = parse(specUpdateInputSchema, input); if ('ok' in parsed) return parsed;
+      try { const { root, ...request } = parsed; return { ok: true, data: await createSddService({ root }).updateSpecPack(request) }; } catch (error) { return toolError(error); }
+    },
+    async sdd_spec_remove(input: unknown): Promise<ToolResult<unknown>> {
+      const parsed = parse(specRemoveInputSchema, input); if ('ok' in parsed) return parsed;
+      try { const { root, ...request } = parsed; return { ok: true, data: await createSddService({ root }).removeSpecPack(request) }; } catch (error) { return toolError(error); }
     },
     async sdd_status(input: unknown): Promise<ToolResult<unknown>> {
       const parsed = parse(statusInputSchema, input); if ('ok' in parsed) return parsed;

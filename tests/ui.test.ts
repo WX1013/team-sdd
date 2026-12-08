@@ -1,7 +1,10 @@
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { basename, join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as readModel from '../src/ui/read-model.js';
+import { LocalEventRepository } from '../src/storage/local-repositories.js';
 import { runCli } from '../src/cli.js';
 import { buildWorkspaceSnapshot, readDeliveryMarkdownFile, renderUiHtml, startUiServer } from '../src/ui/index.js';
 import { LocalDeliveryRepository } from '../src/storage/local-repositories.js';
@@ -23,6 +26,17 @@ afterEach(async () => {
 });
 
 describe('UI offline bundle', () => {
+  it('formats Markdown text without rewriting link attributes', () => {
+    const script = renderUiHtml().match(/<script>([\s\S]*?)<\/script>/)![1]!;
+    const renderer = script.slice(script.indexOf('  var BACKTICK'), script.indexOf('  function renderMarkdownHtml'));
+    const escape = script.slice(script.indexOf('  function escapeHtml'), script.indexOf('\n  }', script.indexOf('  function escapeHtml')) + 4);
+    const render = new Function(escape + renderer + 'return renderInlineMarkdown;')() as (line: string) => string;
+    const rendered = render('[x](#PASS y) [x](javascript:alert(1)) [x](//evil.test) <script> `PASS`');
+    expect(rendered).toContain('href="#PASS y"');
+    expect(rendered).not.toMatch(/javascript:|\/\/evil\.test|<script>/);
+    expect(rendered).toContain('<code class="md-inline-code">PASS</code>');
+  });
+
   it('renders zero-CDN self-contained HTML with valid JS syntax', () => {
     const html = renderUiHtml();
     expect(html).toContain('<!DOCTYPE html>');
@@ -58,7 +72,8 @@ describe('UI read-model', () => {
 
     expect(snapshot.deliveries).toEqual([]);
     expect(snapshot.invalid).toEqual([]);
-    expect(snapshot.workspace.rootPath).toBe(root);
+    expect(snapshot.configError).toBeUndefined();
+    expect(snapshot.workspace.rootPath).toBe(basename(root));
   });
 
   it('aggregates multi-state deliveries, specs, tasks, markdown files, and invalid metadata safely', async () => {
@@ -97,7 +112,7 @@ describe('UI read-model', () => {
     );
     await writeFile(
       join(root, 'sdd', 'deliveries', 'DLV-002', 'specs', 'SP-001', 'plan.md'),
-      '# Plan SP-001\n\n- [x] Task 1: 路由判定 `src/router.ts`\n- [ ] Task 2: 回滚单测 `tests/router.test.ts`\n',
+      '# Plan SP-001\n\n- [x] unrelated\n\n### Task 1\n- [x] 路由判定 `src/router.ts`\n### Task 2\n- [ ] 回滚单测 `tests/router.test.ts`\n',
       'utf8',
     );
     await writeFile(
@@ -161,6 +176,72 @@ describe('UI read-model', () => {
     expect(stale.specApproval?.valid).toBe(false);
   });
 
+  it('marks approved Design as stale after changes and describes heading-only Plan progress', async () => {
+    const root = await makeTempWorkspace();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'UI', type: 'APPLICATION_INIT' });
+    const directory = join(root, 'sdd/deliveries', deliveryId);
+    const repository = new LocalDeliveryRepository(root);
+    await repository.save({ ...(await repository.read(deliveryId)), state: 'DESIGN' });
+    await writeFile(join(directory, 'design.md'), '# Design');
+    await service.approve({ deliveryId, artifact: 'design', approvedBy: 'Reviewer', confirmation: 'cli-tty' });
+    await writeFile(join(directory, 'design.md'), '# Changed');
+    await repository.save({ ...(await repository.read(deliveryId)), state: 'SPEC' });
+    await service.createSpecPack({ deliveryId, id: 'SP-001', title: 'Plan' });
+    await writeFile(join(directory, 'specs/SP-001/plan.md'), '# Plan\n\n- [x] Unrelated\n\n### Task 1\n\n### Task 2');
+    const delivery = await repository.read(deliveryId);
+    await repository.save({ ...delivery, state: 'EXECUTION', specs: [{ ...delivery.specs[0]!, state: 'CODE' }] });
+    const view = (await buildWorkspaceSnapshot(root)).deliveries[0]!;
+    expect(view.design).toMatchObject({
+      statusText: '审批失效，文件在审批后被修改', approval: { valid: false },
+    });
+    expect(view.specs[0]?.plan.statusText).toBe('2 个任务，进行中');
+  });
+
+  it('keeps Deliveries visible under invalid config and marks an active mutation', async () => {
+    const root = await makeTempWorkspace();
+    const service = createSddService({ root });
+    await service.init({ checksPreset: 'node' });
+    const { deliveryId } = await service.createDelivery({ title: 'Visible', type: 'FEATURE_CHANGE' });
+    const directory = join(root, 'sdd/deliveries', deliveryId);
+    await mkdir(join(directory, '.workflow-mutation.lock'));
+    await writeFile(join(root, '.sdd/config.yaml'), 'invalid: [');
+    await symlink(join(root, '.sdd/config.yaml'), join(directory, 'design.md'));
+    const snapshot = await buildWorkspaceSnapshot(root);
+    expect(snapshot.configError?.code).toBe('PROJECT_CONFIG_INVALID');
+    expect(snapshot.deliveries[0]).toMatchObject({
+      id: deliveryId, updating: true,
+      deliveryCheck: { coverage: '未定义需求编号' },
+    });
+    expect(snapshot.deliveries[0]?.markdownFiles.find((file) => file.name === 'design.md')?.statusText).toBe('路径不安全');
+  });
+
+  it('shows event details in reverse log order when timestamps tie', async () => {
+    const root = await makeTempWorkspace();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Events', type: 'FEATURE_CHANGE' });
+    const repository = new LocalDeliveryRepository(root);
+    await repository.save({ ...(await repository.read(deliveryId)), state: 'SPEC' });
+    await service.createSpecPack({ deliveryId, id: 'SP-001', title: 'Runtime' });
+    const identity = { deliveryId, occurredAt: '2099-01-15T00:00:00.000Z' };
+    await new LocalEventRepository(root).appendMany(deliveryId, [
+      { ...identity, type: 'spec.created', metadata: { specId: 'SP-001' } },
+      { ...identity, type: 'spec.transitioned', metadata: { specId: 'SP-001', previousState: 'READY', nextState: 'PLAN' } },
+      { ...identity, type: 'spec.transitioned', metadata: { specId: 'SP-001', previousState: 'PLAN', nextState: 'CODE' } },
+      { ...identity, type: 'check.failed', metadata: { specId: 'SP-001' } },
+      { ...identity, type: 'spec.reviewed', metadata: { specId: 'SP-001', hash: 'sha256:1234567890' } },
+      { ...identity, type: 'delivery.transitioned', previousState: 'CHECK', nextState: 'DONE' },
+      { ...identity, type: 'delivery.completed', metadata: { actor: 'last' } },
+    ]);
+    const delivery = (await buildWorkspaceSnapshot(root)).deliveries[0]!;
+    expect(delivery.events.slice(0, 7).map((event) => event.detail)).toEqual([
+      '交付已完成', 'CHECK → DONE', 'SP-001 独立审查通过 · sha256:12345678', 'SP-001 检查未通过',
+      'SP-001 PLAN → CODE', 'SP-001 READY → PLAN', '拆分 Spec Pack SP-001 · Runtime',
+    ]);
+    expect(delivery.updatedBy).toBe('last');
+    expect(delivery.updatedAt).toBe('2099-01-15 00:00 UTC');
+  });
+
   it('reads delivery markdown safely and rejects traversal, non-md, cross-delivery, and symlink paths', async () => {
     const root = await makeTempWorkspace();
     const service = createSddService({ root });
@@ -194,6 +275,110 @@ describe('UI read-model', () => {
 });
 
 describe('UI local HTTP & SSE server', () => {
+  it('validates request authority before exposing any route', async () => {
+    const handle = await startUiServer({ root: await makeTempWorkspace(), port: 0 });
+    try {
+      for (const path of ['/api/snapshot', '/api/deliveries/DLV-001/markdown', '/api/events']) {
+        const status = await new Promise<number | undefined>((resolve, reject) => {
+          const req = request(handle.url + path, { headers: { Host: 'external.test:' + handle.port } }, (res) => {
+            resolve(res.statusCode);
+            res.destroy();
+          });
+          req.on('error', reject);
+          req.end();
+        });
+        expect(status).toBe(421);
+      }
+      expect((await fetch(handle.url + '/api/snapshot', { headers: { Origin: 'https://external.test' } })).status).toBe(403);
+      expect((await fetch(handle.url, { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status).toBe(403);
+      expect((await fetch(handle.url, { headers: { Origin: handle.url } })).status).toBe(200);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('uses an available port when the default is occupied', async () => {
+    const blocker = createServer();
+    await new Promise<void>((resolve) => blocker.listen(4173, '127.0.0.1', resolve));
+    try {
+      const handle = await startUiServer({ root: await makeTempWorkspace() });
+      try {
+        expect(handle.port).not.toBe(4173);
+      } finally {
+        await handle.close();
+      }
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+  });
+
+  it('returns fixed errors, rejects malformed paths and caps Markdown preview size', async () => {
+    const root = await makeTempWorkspace();
+    const { deliveryId } = await createSddService({ root }).createDelivery({ title: 'Limits', type: 'FEATURE_CHANGE' });
+    const path = 'sdd/deliveries/' + deliveryId + '/requirement.md';
+    await writeFile(join(root, path), Buffer.alloc(2 * 1024 * 1024 + 1));
+    const handle = await startUiServer({ root, port: 0 });
+    const snapshot = vi.spyOn(readModel, 'buildWorkspaceSnapshot').mockRejectedValueOnce(new Error(root));
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const oversized = await fetch(handle.url + '/api/deliveries/' + deliveryId + '/markdown?path=' + path);
+      expect(await oversized.json()).toMatchObject({ code: 'ARTIFACT_TOO_LARGE' });
+      expect((await fetch(handle.url + '/api/deliveries/%E0%A4%A/markdown')).status).toBe(400);
+      const failed = await fetch(handle.url + '/api/snapshot');
+      expect(failed.status).toBe(500);
+      const body = await failed.text();
+      expect(body).toContain('UI_INTERNAL_ERROR');
+      expect(body).not.toContain(root);
+      expect(stderr).toHaveBeenCalled();
+    } finally {
+      snapshot.mockRestore();
+      stderr.mockRestore();
+      await handle.close();
+    }
+  });
+
+  it('shares one snapshot per change burst among concurrent consumers', async () => {
+    const handle = await startUiServer({ root: await makeTempWorkspace(), port: 0 });
+    const build = vi.spyOn(readModel, 'buildWorkspaceSnapshot');
+    const abort = new AbortController();
+    try {
+      const read = () => fetch(handle.url + '/api/snapshot').then((res) => res.json());
+      const first = await Promise.all([read(), read(), read()]);
+      expect(first[1]).toEqual(first[0]);
+      expect(build).toHaveBeenCalledTimes(1);
+      const streams = await Promise.all(Array.from({ length: 3 }, () => fetch(handle.url + '/api/events', { signal: abort.signal })));
+      for (let index = 0; index < 10; index++) handle.notifyChange();
+      await Promise.all(streams.map(async (stream) => {
+        const reader = stream.body!.getReader();
+        let chunk: string;
+        do {
+          chunk = new TextDecoder().decode((await reader.read()).value);
+        } while (!chunk.includes('event: update'));
+        reader.releaseLock();
+        await read();
+      }));
+      expect(build).toHaveBeenCalledTimes(2);
+    } finally {
+      abort.abort();
+      build.mockRestore();
+      await handle.close();
+    }
+  });
+
+  it('uses a fresh script nonce per page', async () => {
+    const handle = await startUiServer({ root: await makeTempWorkspace(), port: 0 });
+    try {
+      const first = await fetch(handle.url);
+      const second = await fetch(handle.url);
+      const nonce = first.headers.get('content-security-policy')?.match(/script-src 'nonce-([^']+)'/)?.[1];
+      expect(nonce).toBeTruthy();
+      expect(await first.text()).toContain('<script nonce="' + nonce + '">');
+      expect(second.headers.get('content-security-policy')).not.toContain(nonce);
+    } finally {
+      await handle.close();
+    }
+  });
+
   it('serves read-only endpoints, rejects mutations, and broadcasts SSE updates', async () => {
     const root = await makeTempWorkspace();
     const service = createSddService({ root });
@@ -252,8 +437,10 @@ describe('UI local HTTP & SSE server', () => {
       expect(received).toContain('event: connected');
 
       handle.notifyChange('test-trigger');
-      const secondChunk = await reader.read();
-      received += decoder.decode(secondChunk.value, { stream: true });
+      while (!received.includes('test-trigger')) {
+        const chunk = await reader.read();
+        received += decoder.decode(chunk.value, { stream: true });
+      }
       expect(received).toContain('event: update');
       expect(received).toContain('test-trigger');
 

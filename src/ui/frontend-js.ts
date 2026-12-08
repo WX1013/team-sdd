@@ -115,6 +115,8 @@ export const UI_JS: string = `
     var doneTasks = d.specs.reduce(function (sum, s) {
       return sum + s.plan.tasks.filter(function (t) { return t.state === 'done'; }).length;
     }, 0);
+    var headingOnlyInProgress = d.specs.filter(function (s) { return s.state === 'CODE' && !s.plan.tracksProgress && s.plan.tasks.length; });
+    var codeProgress = headingOnlyInProgress.length ? totalTasks + ' 个任务，进行中' : doneTasks + '/' + totalTasks;
     var passedChecks = d.specs.filter(function (s) { return s.check.status === 'done'; }).length;
     var blockers = []
       .concat(d.requirement.blockers || [])
@@ -126,6 +128,7 @@ export const UI_JS: string = `
       doneSpecs: doneSpecs,
       totalTasks: totalTasks,
       doneTasks: doneTasks,
+      codeProgress: codeProgress,
       passedChecks: passedChecks,
       blockers: blockers,
     };
@@ -138,7 +141,7 @@ export const UI_JS: string = `
       { label: '需求', detail: d.requirement.reqs.length + ' 项', status: d.requirement.status },
       { label: '设计', detail: d.design.status === 'skipped' ? '跳过' : d.design.reqCoverage, status: d.design.status },
       { label: 'Spec', detail: m.doneSpecs + '/' + m.totalSpecs, status: m.totalSpecs === 0 ? 'pending' : m.doneSpecs === m.totalSpecs ? 'done' : 'active' },
-      { label: '编码', detail: m.totalTasks ? (m.doneTasks + '/' + m.totalTasks) : '0', status: m.totalTasks === 0 ? 'pending' : m.doneTasks === m.totalTasks ? 'done' : 'active' },
+      { label: '编码', detail: m.totalTasks ? m.codeProgress : '0', status: m.totalTasks === 0 ? 'pending' : m.doneTasks === m.totalTasks ? 'done' : 'active' },
       { label: '检查', detail: m.totalSpecs ? (m.passedChecks + '/' + m.totalSpecs) : '0', status: hasSpecCheckBlock ? 'blocked' : (m.totalSpecs > 0 && m.passedChecks === m.totalSpecs ? 'done' : 'pending') },
       { label: '交付', detail: d.deliveryCheck.status === 'done' ? 'PASS' : d.deliveryCheck.status === 'blocked' ? '待处理' : '待验', status: d.deliveryCheck.status },
     ];
@@ -165,18 +168,22 @@ export const UI_JS: string = `
   var STRIP_MD_RE = new RegExp('[' + BACKTICK + '*_]', 'g');
 
   function renderInlineMarkdown(text) {
-    var codeSpans = [];
-    var s = escapeHtml(text).replace(INLINE_CODE_RE, function (_, code) {
-      var idx = codeSpans.length;
-      codeSpans.push('<code class="md-inline-code">' + code + '</code>');
-      return '@@CODE' + idx + '@@';
-    });
+    var fragments = [];
+    var token = '\\u0000';
+    function stash(html) {
+      return token + (fragments.push(html) - 1) + token;
+    }
 
+    var s = escapeHtml(text).replace(/\\u0000/g, '\\uFFFD').replace(INLINE_CODE_RE, function (_, code) {
+      return stash('<code class="md-inline-code">' + code + '</code>');
+    });
     s = s.replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g, function (_, label, url) {
       var clean = url.trim();
-      var safeUrl = /^(https?:\\/\\/|#|\\/|[a-zA-Z0-9._\\/-]+$)/.test(clean) ? clean : '#';
-      var targetAttr = safeUrl.indexOf('http') === 0 ? ' target="_blank" rel="noopener noreferrer"' : '';
-      return '<a href="' + safeUrl + '"' + targetAttr + ' style="color:var(--link);">' + label + '</a>';
+      var safeUrl = /^(?:https?:\\/\\/|#|\\/(?![\\/\\\\])|[a-zA-Z0-9._][a-zA-Z0-9._\\/-]*$)/i.test(clean) &&
+        !/[\\u0000-\\u001f\\\\]/.test(clean) ? clean : '#';
+      var targetAttr = /^https?:/i.test(safeUrl) ? ' target="_blank" rel="noopener noreferrer"' : '';
+      var renderedLabel = label.replace(/\\u0000(\\d+)\\u0000/g, function (_, i) { return fragments[Number(i)]; });
+      return stash('<a href="' + safeUrl + '"' + targetAttr + ' style="color:var(--link);">' + renderedLabel + '</a>');
     });
 
     s = s.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
@@ -186,10 +193,9 @@ export const UI_JS: string = `
     s = s.replace(/\\b(FAIL)\\b/g, '<span class="md-token-fail mono">$1</span>');
     s = s.replace(/\\b((?:REQ|BR|AC|SP|DLV)-[A-Za-z0-9_-]+)\\b/g, '<span class="md-token-id mono">$1</span>');
 
-    s = s.replace(/@@CODE(\\d+)@@/g, function (_, i) {
-      return codeSpans[Number(i)] || '';
+    return s.replace(/\\u0000(\\d+)\\u0000/g, function (_, i) {
+      return fragments[Number(i)];
     });
-    return s;
   }
 
   function extractMarkdownToc(md) {
@@ -507,7 +513,7 @@ export const UI_JS: string = `
         '- 需求：' + (d.requirement.reqs.join(', ') || '暂无') + '（' + d.requirement.statusText + '）\\n' +
         '- 设计方案：' + d.design.statusText + '（覆盖 ' + d.design.reqCoverage + '）\\n' +
         '- Spec 包：' + m.doneSpecs + ' / ' + m.totalSpecs + ' DONE\\n' +
-        '- Plan 编码进度：' + m.doneTasks + ' / ' + m.totalTasks + ' Tasks\\n' +
+        '- Plan 编码进度：' + m.codeProgress + '\\n' +
         '- Spec 检查通过：' + m.passedChecks + ' / ' + m.totalSpecs + '\\n' +
         '- Delivery 检查：' + d.deliveryCheck.statusText,
     };
@@ -658,12 +664,12 @@ export const UI_JS: string = `
           },
           {
             id: planId, kind: 'plan-code', _row: idx, deliveryId: d.id, code: sp.id + ' · PLAN',
-            title: sp.plan.tasks.length ? ('编码进度 ' + doneTasks + '/' + sp.plan.tasks.length + ' Tasks') : '实施计划',
+            title: sp.plan.tracksProgress && sp.plan.tasks.length ? ('编码进度 ' + doneTasks + '/' + sp.plan.tasks.length) : '实施计划',
             path: sp.plan.path, status: sp.plan.status, statusText: sp.plan.statusText, x: 928, y: y, w: 252,
             updatedAt: sp.plan.updatedAt, updatedBy: d.updatedBy,
             summary: '关联改动文件 ' + sp.plan.changedFiles + ' 个',
             tasks: sp.plan.tasks,
-            progress: { done: doneTasks, total: sp.plan.tasks.length },
+            progress: sp.plan.tracksProgress ? { done: doneTasks, total: sp.plan.tasks.length } : null,
             blockers: [],
           },
           {
@@ -718,9 +724,9 @@ export const UI_JS: string = `
       x: 1536, y: midY, w: 222,
       updatedAt: d.deliveryCheck.updatedAt,
       updatedBy: d.deliveryCheck.updatedBy,
-      summary: '需求覆盖率：' + d.deliveryCheck.coverage,
+      summary: d.deliveryCheck.coverage === '未定义需求编号' ? d.deliveryCheck.coverage : '需求覆盖率：' + d.deliveryCheck.coverage,
       checkGrid: [
-        { label: '覆盖 ' + d.deliveryCheck.coverage, state: d.deliveryCheck.coverage === '100%' ? 'pass' : 'pending' },
+        { label: d.deliveryCheck.coverage === '未定义需求编号' ? d.deliveryCheck.coverage : '覆盖 ' + d.deliveryCheck.coverage, state: d.deliveryCheck.coverage === '100%' ? 'pass' : 'pending' },
         { label: '集成', state: d.deliveryCheck.integration },
         { label: '回归', state: d.deliveryCheck.regression },
         { label: '交付验收', state: d.deliveryCheck.acceptance },
@@ -830,17 +836,18 @@ export const UI_JS: string = `
     els.canvasHudCard.innerHTML =
       '<button id="hud-back" class="hud-back">← 返回列表</button>' +
       '<span class="hud-sep">|</span>' +
+      (d.updating ? '<span class="pill tint-warning">更新中</span>' : '') +
       '<span class="hud-stat">需求 <strong class="mono">' + d.requirement.reqs.length + '</strong></span>' +
       '<span class="hud-stat">设计 <strong>' + escapeHtml(d.design.statusText) + '</strong></span>' +
       '<span class="hud-stat">Spec <strong class="mono">' + m.doneSpecs + '/' + m.totalSpecs + '</strong></span>' +
       (d.specApproval
         ? '<span class="pill ' + (!d.specApproval.valid || weakerConfirmation(d.specApproval.confirmation) ? 'tint-warning' : 'tint-success') + '">' +
-          (d.specApproval.valid ? '整组 Spec 已审批' : '整组 Spec 审批已失效') +
+          (d.specApproval.valid ? '整组 Spec 已审批' : '整组 Spec 审批失效，文件在审批后被修改') +
           ' · ' + escapeHtml(d.specApproval.by) +
           ' · ' + escapeHtml(d.specApproval.hash) +
           ' · ' + escapeHtml(confirmationLabel(d.specApproval.confirmation)) + '</span>'
         : '') +
-      '<span class="hud-stat">编码 <strong class="mono">' + m.doneTasks + '/' + m.totalTasks + '</strong></span>' +
+      '<span class="hud-stat">编码 <strong class="mono">' + escapeHtml(m.codeProgress) + '</strong></span>' +
       '<span class="hud-stat">检查 <strong class="mono">' + m.passedChecks + '/' + m.totalSpecs + '</strong></span>' +
       '<span class="pill ' + (m.blockers.length ? 'tint-warning' : 'tint-success') + '">' +
         (m.blockers.length ? (m.blockers.length + ' 项阻塞') : '无门禁阻塞') +
@@ -857,7 +864,7 @@ export const UI_JS: string = `
   function renderNodeInner(n) {
     var st = statusStyles(n.status);
     if (n.kind === 'plan-code') {
-      var pct = n.progress.total ? Math.round((n.progress.done / n.progress.total) * 100) : 0;
+      var pct = n.progress && n.progress.total ? Math.round((n.progress.done / n.progress.total) * 100) : 0;
       var barBg = n.status === 'done' ? 'var(--success)' : n.status === 'active' ? 'var(--primary)' : 'var(--muted)';
       return '<div class="node-top">' +
         '<span class="node-code mono">' + escapeHtml(n.code) + '</span>' +
@@ -865,9 +872,9 @@ export const UI_JS: string = `
       '</div>' +
       '<div class="node-meta" style="margin-top:8px;color:var(--fg);">' +
         '<span style="font-weight:600;">' + escapeHtml(n.title) + '</span>' +
-        '<span class="mono" style="color:var(--muted);">' + pct + '%</span>' +
+        (n.progress ? '<span class="mono" style="color:var(--muted);">' + pct + '%</span>' : '') +
       '</div>' +
-      '<div class="progress-track"><div class="progress-fill" style="width:' + pct + '%;background:' + barBg + ';"></div></div>' +
+      (n.progress ? '<div class="progress-track"><div class="progress-fill" style="width:' + pct + '%;background:' + barBg + ';"></div></div>' : '') +
       '<div class="node-meta"><span class="truncate">' + escapeHtml(n.summary) + '</span></div>';
     }
     if (n.kind === 'spec-check' || n.kind === 'delivery-check') {
@@ -1205,7 +1212,7 @@ export const UI_JS: string = `
 
       var showApprovalFields = node.id === 'req' || node.id === 'design' || Boolean(node.approval);
       var approverHtml = node.approval
-        ? '<span style="font-weight:500;color:' + (node.approval.valid ? 'var(--success)' : 'var(--warning)') + ';">' + (node.approval.valid ? '✓ ' : '⚠ ') + escapeHtml(node.approval.by) + (node.approval.valid ? '' : '（已失效）') + '</span>'
+        ? '<span style="font-weight:500;color:' + (node.approval.valid ? 'var(--success)' : 'var(--warning)') + ';">' + (node.approval.valid ? '✓ ' : '⚠ ') + escapeHtml(node.approval.by) + (node.approval.valid ? '' : '（审批失效，文件在审批后被修改）') + '</span>'
         : '<span style="color:var(--muted);">未审批</span>';
       var approvalHashHtml = node.approval
         ? '<span class="mono">' + escapeHtml(node.approval.hash) + '</span>'
@@ -1358,7 +1365,7 @@ export const UI_JS: string = `
             var isAct = f.path === activeFile.path;
             return '<button data-doc-path="' + escapeHtml(f.path) + '" class="doc-tree-item' + (isAct ? ' active' : '') + '">' +
               '<span class="doc-tree-left"><span class="dot ' + st.dot + '"></span><span class="mono truncate" style="font-weight:500;">' + escapeHtml(f.name) + '</span></span>' +
-              '<span class="doc-tree-status truncate">' + escapeHtml(f.exists ? f.statusText : '未创建') + '</span>' +
+              '<span class="doc-tree-status truncate">' + escapeHtml(f.exists || f.statusText === '路径不安全' ? f.statusText : '未创建') + '</span>' +
             '</button>';
           }).join('') +
         '</div></div>';
@@ -1389,7 +1396,7 @@ export const UI_JS: string = `
 
     var apprEl = document.getElementById('docs-active-approval');
     if (activeFile.approval) {
-      apprEl.textContent = (activeFile.approval.valid ? '✓ ' : '⚠ ') + activeFile.approval.by + ' · ' + activeFile.approval.hash +
+      apprEl.textContent = (activeFile.approval.valid ? '✓ ' : '⚠ ') + activeFile.approval.by + (activeFile.approval.valid ? '' : ' · 审批失效，文件在审批后被修改') + ' · ' + activeFile.approval.hash +
         ' · ' + confirmationLabel(activeFile.approval.confirmation);
       apprEl.style.color = weakerConfirmation(activeFile.approval.confirmation) ? 'var(--warning)' : '';
       apprEl.classList.remove('hidden');
@@ -1465,6 +1472,10 @@ export const UI_JS: string = `
   // Global Render, Live Sync & Controls
   // =========================================================================
   function renderAll() {
+    var configBanner = document.getElementById('config-error');
+    configBanner.classList.toggle('hidden', !snapshot.configError);
+    configBanner.textContent = snapshot.configError ? '项目配置错误 · ' + snapshot.configError.message : '';
+
     renderTopChrome();
     if (scope === 'workspace') renderOverviewKanban();
     if (isCanvasVisible()) renderCanvas();

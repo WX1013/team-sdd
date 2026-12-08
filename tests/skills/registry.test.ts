@@ -45,7 +45,7 @@ describe('Team SDD logical Skill Registry', () => {
     expect(template).toContain('SP-001 · Records');
     expect(template).toContain('编号：');
     expect(template).not.toContain('REQ-001');
-    expect(definition?.submissionCommand({ deliveryId: 'DLV-001', specId: 'SP-001' })).toBe('sdd submit DLV-001 spec --spec SP-001');
+    expect(definition?.submissionCommand({ deliveryId: 'DLV-001', specId: 'SP-001' })).toBe('sdd submit DLV-001 spec');
   });
 
   it('renders a Design Requirement Coverage section', () => {

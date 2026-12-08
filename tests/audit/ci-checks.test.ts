@@ -54,19 +54,19 @@ describe('CI trust checks', () => {
     });
   });
 
-  it('does not run CI commands when repository audit findings already block CI', async () => {
+  it('runs all CI commands when repository audit findings already block CI', async () => {
     const root = await createRoot();
     const service = createSddService({ root });
     await service.init();
     await service.createDelivery({ id: 'DLV-001', title: 'Records', type: 'APPLICATION_INIT' });
     await writePackage(root, {
-      test: "node -e \"require('node:fs').writeFileSync('should-not-run', 'test')\"",
-      typecheck: "node -e \"require('node:fs').writeFileSync('should-not-run', 'typecheck')\"",
-      build: "node -e \"require('node:fs').writeFileSync('should-not-run', 'build')\"",
+      test: "node -e \"require('node:fs').writeFileSync('check-result', 'test')\"",
+      typecheck: "node -e \"require('node:fs').writeFileSync('check-result', 'typecheck')\"",
+      build: "node -e \"require('node:fs').writeFileSync('check-result', 'build')\"",
     });
 
-    await expect(service.verifyRepository({ mode: 'ci' })).resolves.toMatchObject({ ok: false });
-    await expect(access(join(root, 'should-not-run'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(service.verifyRepository({ mode: 'ci', strictActive: true })).resolves.toMatchObject({ ok: false });
+    await expect(readFile(join(root, 'check-result'), 'utf8')).resolves.toBe('build');
   });
 
   it('does not run project commands in Hook mode', async () => {

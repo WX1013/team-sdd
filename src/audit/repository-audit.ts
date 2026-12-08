@@ -14,6 +14,7 @@ import type {
   DeliveryState,
   SpecId,
   SpecState,
+  SpecSummary,
   WorkflowEvent,
 } from '../domain/types.js';
 import { evaluateDesignGate, evaluateRequirementGate } from '../gates/requirements.js';
@@ -22,6 +23,8 @@ import type { GateResult } from '../gates/types.js';
 import { resolveActivity } from '../runtime/next-context.js';
 import { LocalDeliveryRepository, LocalEventRepository } from '../storage/local-repositories.js';
 import { assertProjectPath } from '../storage/project-paths.js';
+import { applySpecMutationArtifacts } from '../workflow/spec-mutation-artifacts.js';
+import { recoverWorkflowWrite } from '../workflow/workflow-write.js';
 import type { AuditFinding, AuditResult, VerifyMode } from './types.js';
 
 const deliveryStates = new Set<DeliveryState>(['REQUIREMENT', 'DESIGN', 'SPEC', 'EXECUTION', 'CHECK', 'DONE']);
@@ -31,7 +34,7 @@ const approvalEventTypes = approvalArtifacts.map((artifact) => `${artifact}.appr
 const knownEventTypes = new Set([
   'delivery.created', 'delivery.transitioned', 'delivery.completed',
   'execution.selected', 'design.decided', ...approvalEventTypes,
-  'spec.created', 'spec.reviewed', 'spec.transitioned', 'artifact.submitted', 'check.failed',
+  'spec.created', 'spec.updated', 'spec.removed', 'spec.reviewed', 'spec.transitioned', 'artifact.submitted', 'check.failed',
 ]);
 
 function finding(code: string, message: string, artifact: string, nextStep: string): AuditFinding {
@@ -39,7 +42,10 @@ function finding(code: string, message: string, artifact: string, nextStep: stri
 }
 
 function result(findings: AuditFinding[]): AuditResult {
-  return findings.length === 0 ? { ok: true, findings: [] } : { ok: false, findings };
+  return {
+    ok: findings.every((entry) => entry.severity === 'info'),
+    findings: findings.map((entry) => ({ ...entry, severity: entry.severity ?? 'error' })),
+  };
 }
 
 function errorMessage(error: unknown): string {
@@ -58,6 +64,10 @@ function eventArtifact(delivery: DeliveryMetadata): string {
   return join('.sdd', 'events', `${delivery.id}.jsonl`);
 }
 
+function validSpecId(value: unknown): value is SpecId {
+  return typeof value === 'string' && /^SP-[A-Za-z0-9][A-Za-z0-9_-]*$/.test(value);
+}
+
 function eventFieldError(event: WorkflowEvent): string | undefined {
   const metadata = event.metadata;
   const isApproval = approvalEventTypes.some((type) => type === event.type);
@@ -70,11 +80,23 @@ function eventFieldError(event: WorkflowEvent): string | undefined {
   if (event.type === 'design.decided' && (metadata?.actorType !== 'human' || typeof metadata.approvedBy !== 'string' || !metadata.approvedBy.trim() || typeof metadata.required !== 'boolean' || typeof metadata.reason !== 'string' || !metadata.reason.trim())) {
     return 'design.decided requires human actor, approver, required, and reason metadata.';
   }
-  if (event.type === 'spec.created' && (typeof metadata?.specId !== 'string' || !/^SP-[A-Za-z0-9][A-Za-z0-9_-]*$/.test(metadata.specId))) {
-    return 'spec.created requires a valid Spec Pack ID.';
+  if (['spec.created', 'spec.updated', 'spec.removed'].includes(event.type) && !validSpecId(metadata?.specId)) {
+    return `${event.type} requires a valid Spec Pack ID.`;
   }
-  if (event.type === 'artifact.submitted' && (typeof metadata?.kind !== 'string' || !['requirement', 'design', 'spec', 'plan', 'check'].includes(metadata.kind) || !hasHash || ((metadata.kind === 'spec' || metadata.kind === 'plan') && typeof metadata.specId !== 'string'))) {
-    return 'artifact.submitted requires a valid artifact kind, SHA-256 hash, and Spec Pack ID for Spec, Plan, or Check artifacts.';
+  if (event.type === 'spec.updated' || (event.type === 'spec.created' && metadata?.spec !== undefined)) {
+    const spec = metadata?.spec as SpecSummary | undefined;
+    if (spec?.id !== metadata?.specId || !spec || spec.state !== 'READY' || typeof spec.title !== 'string' || !spec.title.trim()
+      || !Array.isArray(spec.dependencies) || !spec.dependencies.every(validSpecId)
+      || !Array.isArray(spec.acceptanceCriteria) || !spec.acceptanceCriteria.every((id) => typeof id === 'string' && /^AC-\d+$/.test(id))) {
+      return `${event.type} requires the recorded READY Spec metadata.`;
+    }
+  }
+  if (event.type === 'spec.removed' && (typeof metadata?.archivedId !== 'string'
+    || !metadata.archivedId.startsWith(String(metadata.specId) + '-') || !/^SP-[A-Za-z0-9_-]+$/.test(metadata.archivedId))) {
+    return 'spec.removed requires a valid archive directory name.';
+  }
+  if (event.type === 'artifact.submitted' && (typeof metadata?.kind !== 'string' || !['requirement', 'design', 'spec', 'plan', 'check'].includes(metadata.kind) || !hasHash || (metadata.kind === 'plan' && !validSpecId(metadata.specId)) || (metadata.specId !== undefined && !validSpecId(metadata.specId)))) {
+    return 'artifact.submitted requires a valid artifact kind, SHA-256 hash, and a valid Spec Pack ID when required or supplied.';
   }
   if (isApproval && (typeof metadata?.approvedBy !== 'string' || !metadata.approvedBy.trim() || !hasHash)) {
     return `${event.type} requires an approver and SHA-256 hash.`;
@@ -98,6 +120,7 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
   let executionSelections = 0;
   const acceptedReviews = new Map<string, string>();
   const specHistory = new Map<SpecId, SpecState>();
+  const specRecords = new Map<SpecId, SpecSummary>();
 
   const deliveryHistoryFinding = (message: string) => findings.push(finding(
     'EVENT_DELIVERY_HISTORY_INVALID',
@@ -243,15 +266,29 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
 
     if (event.type === 'spec.created') {
       const specId = event.metadata?.specId;
-      if (typeof specId !== 'string' || !delivery.specs.some((spec) => spec.id === specId)) {
-        specHistoryFinding('spec.created must declare a Spec Pack ID present in delivery metadata.');
+      if (!validSpecId(specId)) {
+        specHistoryFinding('spec.created must declare a valid Spec Pack ID.');
         continue;
       }
       if (specHistory.has(specId as SpecId)) {
         specHistoryFinding(`Spec Pack ${specId} has more than one spec.created READY anchor.`);
         continue;
       }
-      specHistory.set(specId as SpecId, 'READY');
+      specHistory.set(specId, 'READY');
+      if (event.metadata?.spec) specRecords.set(specId, event.metadata.spec as SpecSummary);
+      continue;
+    }
+
+    if (event.type === 'spec.updated' || event.type === 'spec.removed') {
+      const specId = event.metadata?.specId as SpecId;
+      if (deliveryState !== 'SPEC' || specHistory.get(specId) !== 'READY') {
+        specHistoryFinding(`${event.type} requires an existing READY Spec Pack during SPEC.`);
+      } else if (event.type === 'spec.removed') {
+        specHistory.delete(specId);
+        specRecords.delete(specId);
+      } else {
+        specRecords.set(specId, event.metadata!.spec as SpecSummary);
+      }
       continue;
     }
 
@@ -331,8 +368,16 @@ function auditEvents(delivery: DeliveryMetadata, events: WorkflowEvent[]): Audit
   }
   if (delivery.state === 'DONE' && completionCount !== 1) deliveryHistoryFinding('A DONE Delivery requires exactly one completion event.');
 
+  for (const specId of specHistory.keys()) {
+    if (!delivery.specs.some((spec) => spec.id === specId)) specHistoryFinding(`Spec Pack ${specId} exists in events but is absent from delivery metadata.`);
+  }
   for (const spec of delivery.specs) {
     if (spec.reviewCheckHash !== acceptedReviews.get(spec.id)) findings.push(finding('SPEC_REVIEW_RECORD_STALE', `${spec.id} accepted review marker differs from its event history.`, artifact, 'Restore the accepted review metadata and history.'));
+    const recorded = specRecords.get(spec.id);
+    if (recorded && (recorded.title !== spec.title || recorded.dependencies.join(',') !== spec.dependencies.join(',')
+      || recorded.acceptanceCriteria.join(',') !== spec.acceptanceCriteria.join(','))) {
+      specHistoryFinding(`Spec Pack ${spec.id} metadata differs from its latest create or update event.`);
+    }
     const latestState = specHistory.get(spec.id);
     if (!latestState) {
       specHistoryFinding(`Spec Pack ${spec.id} is declared in metadata but is missing its spec.created READY anchor.`);
@@ -400,7 +445,7 @@ function auditMetadata(delivery: DeliveryMetadata): AuditFinding[] {
   return findings;
 }
 
-async function auditSpecDirectories(root: string, delivery: DeliveryMetadata): Promise<AuditFinding[]> {
+async function auditSpecDirectories(root: string, delivery: DeliveryMetadata, pendingRemoval?: SpecId): Promise<AuditFinding[]> {
   const findings: AuditFinding[] = [];
   const directory = join(root, 'sdd', 'deliveries', delivery.id, 'specs');
   let entries: Array<{ isDirectory(): boolean; isSymbolicLink(): boolean; name: string }>;
@@ -416,9 +461,11 @@ async function auditSpecDirectories(root: string, delivery: DeliveryMetadata): P
   for (const entry of entries.filter((candidate) => candidate.isDirectory() || candidate.isSymbolicLink())) {
     if (entry.isSymbolicLink()) {
       findings.push(finding('SPEC_DIRECTORY_INVALID', `Spec directory ${entry.name} is a symbolic link.`, join('sdd', 'deliveries', delivery.id, 'specs', entry.name), 'Restore a real Spec Pack directory.'));
+    } else if (entry.name === '.removed') {
+      continue;
     } else if (!/^SP-[A-Za-z0-9][A-Za-z0-9_-]*$/.test(entry.name)) {
       findings.push(finding('SPEC_DIRECTORY_INVALID', `Spec directory ${entry.name} has an invalid Spec Pack ID.`, join('sdd', 'deliveries', delivery.id, 'specs', entry.name), 'Rename or remove the invalid Spec Pack directory.'));
-    } else if (!declared.has(entry.name)) {
+    } else if (!declared.has(entry.name) && entry.name !== pendingRemoval) {
       findings.push(finding('SPEC_DIRECTORY_UNREGISTERED', `Spec directory ${entry.name} is not declared in delivery.yaml.`, join('sdd', 'deliveries', delivery.id, 'specs', entry.name), 'Register the Spec Pack in delivery.yaml or remove the directory.'));
     }
   }
@@ -558,11 +605,39 @@ function auditApprovalStrength(delivery: DeliveryMetadata, minimum: Confirmation
   });
 }
 
+export async function findInterruptedWorkflowWrite(
+  root: string, delivery: DeliveryMetadata, history: WorkflowEvent[],
+): Promise<ReturnType<typeof recoverWorkflowWrite>> {
+  const recovery = recoverWorkflowWrite(delivery, history);
+  if (!recovery) return undefined;
+  const { updated, batch } = recovery;
+  const prior = history.slice(0, -batch.length);
+  if (auditEvents(delivery, prior).length || auditEvents(updated, history).length || auditMetadata(updated).length) return undefined;
+  const pendingArtifacts = await applySpecMutationArtifacts(root, delivery.id, batch, false).catch(() => undefined);
+  if (!pendingArtifacts || (await auditSpecDirectories(root, updated, pendingArtifacts.pendingRemoval)).length) return undefined;
+  const artifacts = new ArtifactStore(root);
+  for (const [artifact, approval] of Object.entries(updated.approvals) as [ApprovalArtifact, Approval][]) {
+    if (approval.hash !== delivery.approvals[artifact]?.hash && await auditApproval(updated, artifact, artifacts)) return undefined;
+  }
+  for (const event of batch) {
+    if (event.type !== 'artifact.submitted') continue;
+    const { kind, hash, specId } = event.metadata ?? {};
+    if (kind !== 'requirement' && kind !== 'design' && kind !== 'spec' && kind !== 'plan' && kind !== 'check') return undefined;
+    if (specId !== undefined && !validSpecId(specId)) return undefined;
+    const current = kind === 'spec'
+      ? await artifacts.hashSpecSet(updated).catch(() => undefined)
+      : await artifacts.hash({ deliveryId: delivery.id, kind, specId }).catch(() => undefined);
+    if (current === undefined || current !== hash) return undefined;
+  }
+  return recovery;
+}
+
 export async function auditDelivery(input: {
   root: string;
   delivery: DeliveryMetadata;
   mode: VerifyMode;
   minimumConfirmation?: ConfirmationStrength;
+  strictActive?: boolean;
 }): Promise<AuditResult> {
   const findings: AuditFinding[] = [];
   const events = new LocalEventRepository(input.root);
@@ -572,6 +647,11 @@ export async function auditDelivery(input: {
 
   try {
     const history = await events.read(input.delivery.id);
+    const interrupted = await findInterruptedWorkflowWrite(input.root, input.delivery, history);
+    if (interrupted) {
+      return result([finding('WORKFLOW_WRITE_INTERRUPTED', 'The event log contains one complete operation ahead of delivery.yaml.',
+        eventArtifact(input.delivery), `Run sdd repair ${input.delivery.id} --apply to reconcile the recorded operation.`)]);
+    }
     findings.push(...auditEvents(input.delivery, history));
     if (input.delivery.state === 'DONE') {
       const submitted = history.filter((event) => event.type === 'artifact.submitted' && event.metadata?.kind === 'check' && event.metadata.specId === undefined).at(-1);
@@ -594,10 +674,7 @@ export async function auditDelivery(input: {
     if (approvalFinding) findings.push(approvalFinding);
   }
 
-  // CI's active Delivery Check Gate already checks these same accepted reports.
-  if (input.mode !== 'ci' || input.delivery.state !== 'CHECK') {
-    findings.push(...await acceptedReviewFindings({ delivery: input.delivery, artifacts }));
-  }
+  findings.push(...await acceptedReviewFindings({ delivery: input.delivery, artifacts }));
 
   if (input.delivery.state === 'DONE') {
     for (const gate of [await evaluateRequirementGate({ delivery: input.delivery, artifacts }), await evaluateDesignGate({ delivery: input.delivery, artifacts }), await evaluateSpecGate({ delivery: input.delivery, artifacts })]) {
@@ -620,7 +697,16 @@ export async function auditDelivery(input: {
     }
     try {
       const gate = await evaluateActiveGate(input.delivery, artifacts);
-      if (!gate.ok) findings.push(...gate.findings);
+      if (!gate.ok) {
+        for (const entry of gate.findings) {
+          if (findings.some((existing) => existing.code === entry.code && existing.artifact === entry.artifact)) continue;
+          const blocked = input.strictActive || entry.code.endsWith('_APPROVAL_STALE');
+          findings.push({ ...entry, severity: blocked ? 'error' : 'info' });
+        }
+      } else if (input.strictActive && input.delivery.state !== 'DONE') {
+        findings.push(finding('ACTIVE_DELIVERY_INCOMPLETE', 'The Delivery is still in progress.',
+          join('sdd', 'deliveries', input.delivery.id), 'Complete the Delivery before running strict CI verification.'));
+      }
     } catch (error) {
       findings.push(finding(
         'DELIVERY_GATE_INVALID',
@@ -637,6 +723,7 @@ export async function auditDelivery(input: {
 export async function auditRepository(input: {
   root: string;
   mode: 'hook' | 'ci';
+  strictActive?: boolean;
 }): Promise<AuditResult> {
   const findings: AuditFinding[] = [];
   const deliveries = new LocalDeliveryRepository(input.root);
@@ -653,7 +740,7 @@ export async function auditRepository(input: {
     ));
   }
 
-  let deliveryIds;
+  let deliveryIds: Awaited<ReturnType<LocalDeliveryRepository['listIds']>> = [];
   try {
     deliveryIds = await deliveries.listIds();
   } catch (error) {
@@ -663,7 +750,6 @@ export async function auditRepository(input: {
       join('sdd', 'deliveries'),
       'Ensure every Delivery directory has a valid Delivery ID.',
     ));
-    return result(findings);
   }
 
   for (const deliveryId of deliveryIds) {
@@ -680,12 +766,12 @@ export async function auditRepository(input: {
       continue;
     }
     const deliveryAudit = await auditDelivery({
-      root: input.root, delivery, mode: input.mode, minimumConfirmation: config?.approval?.minimumConfirmation ?? defaultMinimumConfirmation,
+      root: input.root, delivery, mode: input.mode, strictActive: input.strictActive, minimumConfirmation: config?.approval?.minimumConfirmation ?? defaultMinimumConfirmation,
     });
     findings.push(...deliveryAudit.findings);
   }
 
-  if (input.mode === 'ci' && findings.length === 0 && config) {
+  if (input.mode === 'ci' && config) {
     findings.push(...await runCiChecks(input.root, config));
   }
 

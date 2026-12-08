@@ -40,6 +40,35 @@ const delivery: DeliveryMetadata = {
 };
 
 describe('Spec Gates', () => {
+  it('requires active Spec AC IDs to match metadata and preserves completed Packs', async () => {
+    const root = await createRoot();
+    await writeSpec(root, 'SP-001', requiredSpec('None', '- AC-001 record'));
+    const artifacts = new ArtifactStore(root);
+    const spec = delivery.specs[0]!;
+    const run = (state: typeof spec.state) => evaluateSpecGate({ delivery: { ...delivery, specs: [{ ...spec, state }] }, artifacts });
+    expect(await run('READY')).toMatchObject({ findings: expect.arrayContaining([
+      expect.objectContaining({ code: 'SPEC_AC_METADATA_MISMATCH' }),
+    ]) });
+    expect(await run('DONE')).not.toMatchObject({ findings: expect.arrayContaining([
+      expect.objectContaining({ code: 'SPEC_AC_METADATA_MISMATCH' }),
+    ]) });
+  });
+
+  it('recognizes every generated Check prompt as unfilled', async () => {
+    const root = await createRoot();
+    const spec = delivery.specs[0]!;
+    await writeSpec(root, 'SP-001', requiredSpec('None'));
+    const checkSnapshot = renderArtifactTemplate({ kind: 'check', delivery, spec });
+    const placeholders = checkSnapshot.match(/<[^>]+>/g) ?? [];
+    expect(placeholders.length).toBeGreaterThan(10);
+    for (const placeholder of placeholders) {
+      const result = await evaluateCheckGate({ delivery, specId: spec.id, artifacts: new ArtifactStore(root), checkSnapshot: placeholder });
+      expect(result).toMatchObject({ ok: false, findings: expect.arrayContaining([
+        expect.objectContaining({ code: 'CHECK_TEMPLATE_UNFILLED' }),
+      ]) });
+    }
+  });
+
   it('rejects cyclic Spec Pack dependencies', async () => {
     const root = await createRoot();
     await writeSpec(root, 'SP-001', requiredSpec('- SP-002'));
@@ -188,7 +217,7 @@ describe('Spec Gates', () => {
       ...delivery,
       state: 'EXECUTION',
       execution: { method: 'native', delegation: 'inline', selectedBy: 'dev', selectedAt: new Date().toISOString() },
-      specs: [{ id: 'SP-001', title: 'Records', state: 'READY', dependencies: [], acceptanceCriteria: [] }],
+      specs: [{ id: 'SP-001', title: 'Records', state: 'READY', dependencies: [], acceptanceCriteria: ['AC-001', 'AC-002'] }],
       approvals: {},
     };
     approvedDelivery.approvals.spec = {

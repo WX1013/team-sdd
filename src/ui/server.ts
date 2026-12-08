@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -21,10 +22,10 @@ export type UiServerHandle = {
   close(): Promise<void>;
 };
 
-const CSP_HEADER = [
+const contentSecurityPolicy = (nonce: string) => [
   "default-src 'self'",
   "style-src 'self' 'unsafe-inline'",
-  "script-src 'self' 'unsafe-inline'",
+  `script-src 'nonce-${nonce}'`,
   "img-src 'self' data:",
   "connect-src 'self'",
   "base-uri 'none'",
@@ -41,14 +42,15 @@ function sendJson(res: ServerResponse, statusCode: number, payload: unknown): vo
   res.end(body);
 }
 
-function sendHtml(res: ServerResponse, html: string): void {
+function sendHtml(res: ServerResponse): void {
+  const nonce = randomBytes(18).toString('base64');
   res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
-    'Content-Security-Policy': CSP_HEADER,
+    'Content-Security-Policy': contentSecurityPolicy(nonce),
     'X-Content-Type-Options': 'nosniff',
   });
-  res.end(html);
+  res.end(renderUiHtml(nonce));
 }
 
 function safeWatch(target: string, recursive: boolean, onChange: () => void): FSWatcher | null {
@@ -69,11 +71,29 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
   const host = options.host ?? '127.0.0.1';
   const requestedPort = options.port ?? 4173;
   const root = options.root;
+  const authority = (name: string) => name.includes(':') ? '[' + name + ']' : name;
+  let allowedHosts = new Set<string>();
 
   const sseClients = new Set<ServerResponse>();
   const watchers = new Map<string, FSWatcher>();
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
+  let pendingReason = 'fs-change';
+  let snapshot: Awaited<ReturnType<typeof buildWorkspaceSnapshot>> | undefined;
+  let building: ReturnType<typeof buildWorkspaceSnapshot> | undefined;
+  let revision = 0;
+
+  const getSnapshot = async () => {
+    while (!snapshot) {
+      const started = revision;
+      building ??= buildWorkspaceSnapshot(root).then((value) => {
+        if (started === revision) snapshot = value;
+        return value;
+      }).finally(() => { building = undefined; });
+      await building;
+    }
+    return snapshot;
+  };
 
   const broadcastUpdate = (reason = 'fs-change') => {
     if (closed) return;
@@ -89,11 +109,15 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
 
   const scheduleUpdate = (reason = 'fs-change') => {
     if (closed) return;
+    if (reason !== 'fs-change') pendingReason = reason;
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
+      revision++;
+      snapshot = undefined;
       syncWatchers();
-      broadcastUpdate(reason);
+      broadcastUpdate(pendingReason);
+      pendingReason = 'fs-change';
     }, 180);
   };
 
@@ -112,8 +136,6 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
     }
   };
 
-  syncWatchers();
-
   const heartbeatTimer = setInterval(() => {
     for (const client of sseClients) {
       try {
@@ -126,6 +148,16 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
   heartbeatTimer.unref();
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const requestHost = req.headers.host?.toLowerCase();
+    if (!requestHost || !allowedHosts.has(requestHost)) {
+      sendJson(res, 421, { code: 'UI_HOST_NOT_ALLOWED', error: 'Host not allowed.' });
+      return;
+    }
+    if (req.headers['sec-fetch-site'] === 'cross-site' ||
+        (req.headers.origin !== undefined && req.headers.origin !== 'http://' + requestHost)) {
+      sendJson(res, 403, { code: 'UI_ORIGIN_NOT_ALLOWED', error: 'Origin not allowed.' });
+      return;
+    }
     const method = req.method ?? 'GET';
     if (method !== 'GET' && method !== 'HEAD') {
       res.writeHead(405, {
@@ -137,18 +169,16 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
       return;
     }
 
-    const reqUrl = new URL(req.url ?? '/', `http://${host}`);
-    const pathname = reqUrl.pathname;
-
     try {
+      const reqUrl = new URL(req.url ?? '/', 'http://' + requestHost);
+      const pathname = reqUrl.pathname;
       if (pathname === '/' || pathname === '/index.html') {
-        sendHtml(res, renderUiHtml());
+        sendHtml(res);
         return;
       }
 
       if (pathname === '/api/snapshot') {
-        const snapshot = await buildWorkspaceSnapshot(root);
-        sendJson(res, 200, snapshot);
+        sendJson(res, 200, await getSnapshot());
         return;
       }
 
@@ -161,7 +191,7 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
         });
         res.write(`event: connected\ndata: ${JSON.stringify({ at: new Date().toISOString() })}\n\n`);
         sseClients.add(res);
-        req.on('close', () => {
+        res.on('close', () => {
           sseClients.delete(res);
         });
         return;
@@ -170,6 +200,7 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
       const mdMatch = pathname.match(/^\/api\/deliveries\/([^/]+)\/markdown$/);
       if (mdMatch) {
         const deliveryId = decodeURIComponent(mdMatch[1]!);
+        decodeURIComponent(reqUrl.search);
         const relPath = reqUrl.searchParams.get('path') ?? '';
         if (!relPath) {
           sendJson(res, 400, { error: 'Missing required query parameter: path' });
@@ -182,15 +213,20 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
 
       sendJson(res, 404, { error: 'Not found' });
     } catch (error: unknown) {
+      if (error instanceof URIError) {
+        sendJson(res, 400, { code: 'UI_INVALID_ENCODING', error: 'Invalid URL encoding.' });
+        return;
+      }
       if (error instanceof DomainError) {
-        sendJson(res, 400, { code: error.code, error: error.message });
+        sendJson(res, error.code === 'ARTIFACT_TOO_LARGE' ? 413 : 400, { code: error.code, error: error.message });
         return;
       }
       if (error instanceof Error && error.message.startsWith('Invalid Delivery ID')) {
         sendJson(res, 400, { code: 'INVALID_DELIVERY_ID', error: error.message });
         return;
       }
-      sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
+      console.error('Team SDD UI request failed:', error);
+      sendJson(res, 500, { code: 'UI_INTERNAL_ERROR', error: 'Unable to process the request.' });
     }
   };
 
@@ -198,7 +234,7 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
     void handleRequest(req, res);
   });
 
-  await new Promise<void>((resolveListen, rejectListen) => {
+  const listen = (port: number) => new Promise<void>((resolveListen, rejectListen) => {
     const onError = (err: Error) => {
       server.off('listening', onListening);
       rejectListen(err);
@@ -209,12 +245,27 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
     };
     server.once('error', onError);
     server.once('listening', onListening);
-    server.listen(requestedPort, host);
+    server.listen(port, host);
   });
+
+  try {
+    try {
+      await listen(requestedPort);
+    } catch (error) {
+      if (options.port !== undefined || (error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error;
+      await listen(0);
+    }
+  } catch (error) {
+    clearInterval(heartbeatTimer);
+    throw error;
+  }
 
   const addr = server.address() as AddressInfo;
   const actualPort = addr.port;
-  const url = `http://${host}:${actualPort}`;
+  const hostNames = ['127.0.0.1', 'localhost', '::1', ...(options.host ? [options.host] : [])];
+  allowedHosts = new Set(hostNames.map((name) => authority(name.toLowerCase()) + ':' + actualPort));
+  const url = `http://${authority(host)}:${actualPort}`;
+  syncWatchers();
 
   const close = async (): Promise<void> => {
     if (closed) return;
@@ -250,7 +301,7 @@ export async function startUiServer(options: StartUiServerOptions): Promise<UiSe
     host,
     port: actualPort,
     server,
-    notifyChange: (reason = 'manual') => broadcastUpdate(reason),
+    notifyChange: (reason = 'manual') => scheduleUpdate(reason),
     close,
   };
 }

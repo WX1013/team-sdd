@@ -1,16 +1,19 @@
+import { applySpecMutationArtifacts, specMarkdownWithMetadata } from './spec-mutation-artifacts.js';
+import { clearExpiredWorkflowLock, expiredWorkflowLock, withWorkflowLock } from './mutation-lock.js';
+import { markWorkflowWrite, recoverWorkflowWrite } from './workflow-write.js';
 import { buildAgentContext } from '../runtime/agent-context.js';
-import { access, lstat, mkdir, readdir, readFile, rmdir } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { access, lstat, mkdir, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
-import { ArtifactStore, deliveryDirectory, sha256, type ArtifactKind } from '../artifacts/artifact-store.js';
-import { auditDelivery, auditRepository } from '../audit/repository-audit.js';
+import { ArtifactStore, deliveryDirectory, sha256, specDirectory, type ArtifactKind } from '../artifacts/artifact-store.js';
+import { auditDelivery, auditRepository, findInterruptedWorkflowWrite } from '../audit/repository-audit.js';
 import type { AuditFinding, AuditResult } from '../audit/types.js';
 import { checkPresetNames, checkPresets, defaultMinimumConfirmation, defaultProjectConfig, detectCheckPreset, detectProjectCheckPresets, gradleWrapperFile, initializeProjectConfig, projectCheckManifests, readProjectConfig, writeProjectConfig, type CheckPreset, type InitializedChecks, type ProjectConfig, type ProjectExecutionStrategy } from '../config/project-config.js';
 import { DomainError } from '../domain/errors.js';
-import { transitionDelivery } from '../domain/transitions.js';
+import { transitionDelivery, transitionSpec } from '../domain/transitions.js';
 import { approvalConfirmations, meetsMinimumConfirmation, type Approval, type ApprovalConfirmation, designImpacts, parseDeliveryId, parseSpecId, type ApprovalArtifact, type DeliveryId, type DeliveryMetadata, type DeliveryType, type DesignDecision, type DesignImpact, type ExecutionMethod, type ExecutionDelegation, type SpecId, type SpecSummary, type WorkflowEvent } from '../domain/types.js';
 import { evaluateDesignGate, evaluateRequirementGate } from '../gates/requirements.js';
-import { evaluateCheckGate, evaluateDeliveryCheckGate, evaluatePlanGate, evaluateSpecGate } from '../gates/specs.js';
+import { evaluateCheckGate, evaluateDeliveryCheckGate, evaluatePlanGate, evaluateSpecGate, extractSpecAcceptanceCriteria, findDependencyCycle, hasPassingSpecEvidence } from '../gates/specs.js';
 import type { GateFinding, GateResult } from '../gates/types.js';
 import { inspectGitHook, installGitHook } from '../integrations/git-hook.js';
 import { agentNames, createProjectAgentInstaller, hasTeamSddClaudeGuardHook, type AgentName, type AgentSelection } from '../agents/index.js';
@@ -20,6 +23,7 @@ import { executionMethods, executionDelegations } from '../domain/types.js';
 import { reviewCapabilityFor, type AgentCapabilities } from '../runtime/capabilities.js';
 import type { ResolvedSkillRuntime } from '../runtime/skill-runtime.js';
 import { LocalDeliveryRepository, LocalEventRepository } from '../storage/local-repositories.js';
+import { markdownSections, visibleMarkdown } from '../markdown/structure.js';
 import { assertProjectPath } from '../storage/project-paths.js';
 
 const fixableHookCodes = new Set(['GIT_HOOK_MISSING', 'GIT_HOOK_INVALID', 'GIT_HOOKS_PATH_INVALID']);
@@ -106,6 +110,9 @@ export type CreateSpecPackInput = {
   acceptanceCriteria?: string[];
 };
 
+export type SpecPackRef = DeliveryRef & { id: SpecId };
+export type UpdateSpecPackInput = SpecPackRef & Partial<Omit<CreateSpecPackInput, keyof SpecPackRef>>;
+
 export type SubmissionResult = {
   accepted: boolean;
   advanced: boolean;
@@ -122,6 +129,8 @@ export type SddService = {
   selectExecution(input: SelectExecutionInput): Promise<CommandResult>;
   setExecutionDefaults(input: { method?: ExecutionMethod; delegation?: ExecutionDelegation }): Promise<ProjectConfig>;
   createSpecPack(input: CreateSpecPackInput): Promise<CommandResult>;
+  updateSpecPack(input: UpdateSpecPackInput): Promise<CommandResult>;
+  removeSpecPack(input: SpecPackRef): Promise<CommandResult>;
   listDeliveries(): Promise<ListDeliveriesResult>;
   getStatus(input: Partial<DeliveryRef>): Promise<StatusResult>;
   previewApproval(input: ApprovalRef): Promise<ApprovalPreview>;
@@ -129,12 +138,13 @@ export type SddService = {
   submitArtifact(input: SubmitArtifactInput): Promise<SubmissionResult>;
   getNext(input: Partial<DeliveryRef> & { capabilities?: Partial<AgentCapabilities> }): Promise<NextResult>;
   verify(input: DeliveryRef): Promise<VerificationResult>;
-  verifyRepository(input: { mode: 'hook' | 'ci' }): Promise<AuditResult>;
+  verifyRepository(input: { mode: 'hook' | 'ci'; strictActive?: boolean }): Promise<AuditResult>;
   doctor(input?: { fix?: boolean }): Promise<DoctorResult>;
-  inspect(input: DeliveryRef): Promise<InspectionResult>;
+  inspect(input: DeliveryRef & { config?: ProjectConfig }): Promise<InspectionResult>;
   events(input: DeliveryRef): Promise<WorkflowEvent[]>;
   getConfig(): Promise<ProjectConfig>;
   readArtifact(input: { deliveryId: DeliveryId; kind: ArtifactKind; specId?: SpecId }): Promise<string | undefined>;
+  /** @deprecated Use setExecutionDefaults with delegation. */
   setExecutionStrategy(input: { strategy: ProjectExecutionStrategy }): Promise<ProjectConfig>;
   setCheckPreset(input: { preset: CheckPreset }): Promise<ProjectConfig>;
   repair(input: DeliveryRef & { apply?: boolean }): Promise<RepairResult>;
@@ -294,6 +304,7 @@ export function createSddService({ root, nodeVersion = process.versions.node }: 
       : { hash: await artifacts.hash(reference), paths: [artifacts.path(reference)] };
   }
 
+  // PLAN and CHECK can still appear in metadata from earlier or interrupted workflows.
   async function evaluate(delivery: DeliveryMetadata): Promise<VerificationResult> {
     const activity = resolveActivity(delivery);
     if (activity === 'REQUIREMENT') return { activity, ...(await evaluateRequirementGate({ delivery, artifacts })) };
@@ -316,9 +327,9 @@ export function createSddService({ root, nodeVersion = process.versions.node }: 
     };
   }
 
-  async function nextFor(delivery: DeliveryMetadata, capabilities?: Partial<AgentCapabilities>): Promise<NextResult> {
+  async function nextFor(delivery: DeliveryMetadata, capabilities?: Partial<AgentCapabilities>, projectConfig?: ProjectConfig): Promise<NextResult> {
     const verification = await evaluate(delivery);
-    const config = await getProjectConfigOrDefault();
+    const config = projectConfig ?? await getProjectConfigOrDefault();
     const requiredArtifacts = artifactForActivity(verification.activity, delivery);
     const context = buildAgentContext({
       delivery, activity: verification.activity, artifacts: requiredArtifacts,
@@ -332,7 +343,7 @@ export function createSddService({ root, nodeVersion = process.versions.node }: 
     return { code, message, artifact, nextStep };
   }
 
-function errorMessage(error: unknown): string {
+  function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
   }
 
@@ -370,17 +381,26 @@ function errorMessage(error: unknown): string {
     return undefined;
   }
 
-  async function advanceDelivery(delivery: DeliveryMetadata, nextState: DeliveryMetadata['state']): Promise<DeliveryMetadata> {
+  async function recordWorkflowWrite(before: DeliveryMetadata, after: DeliveryMetadata, history: WorkflowEvent[]): Promise<void> {
+    const batch = markWorkflowWrite(before, after, history);
+    await events.appendMany(before.id, batch);
+    if (!await applySpecMutationArtifacts(root, before.id, batch, true)) {
+      throw new DomainError('WORKFLOW_REPAIR_UNSAFE', 'Spec artifacts changed during the workflow operation. Inspect the artifacts and event log.');
+    }
+    await deliveries.save(after);
+  }
+
+  async function advanceDelivery(
+    delivery: DeliveryMetadata,
+    nextState: DeliveryMetadata['state'],
+    submission: WorkflowEvent,
+  ): Promise<DeliveryMetadata> {
     const previousState = delivery.state;
     const advanced = { ...delivery, state: transitionDelivery(previousState, nextState) };
-    await deliveries.save(advanced);
-    await events.append({
-      type: 'delivery.transitioned',
-      deliveryId: advanced.id,
-      occurredAt: new Date().toISOString(),
-      previousState,
-      nextState,
-    });
+    const identity = { deliveryId: delivery.id, occurredAt: submission.occurredAt };
+    const history: WorkflowEvent[] = [submission, { ...identity, type: 'delivery.transitioned', previousState, nextState }];
+    if (nextState === 'DONE') history.push({ ...identity, type: 'delivery.completed' });
+    await recordWorkflowWrite(delivery, advanced, history);
     return advanced;
   }
 
@@ -388,33 +408,46 @@ function errorMessage(error: unknown): string {
     const directory = deliveryDirectory(root, id);
     await assertProjectPath(root, directory, 'directory');
     if (createDirectory) await mkdir(directory, { recursive: true });
-    const lock = join(directory, '.workflow-mutation.lock');
-    const deadline = Date.now() + 2_000;
-    for (;;) {
-      await assertProjectPath(root, directory, 'directory');
-      try {
-        // Exclusive across CLI/MCP processes; acquire before reading mutable workflow state.
-        await mkdir(lock);
-        break;
-      } catch (error: unknown) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT') await getDelivery(id);
-        if (code !== 'EEXIST') throw error;
-        if (Date.now() >= deadline) {
-          throw new DomainError('DELIVERY_MUTATION_IN_PROGRESS', 'Another workflow operation is in progress. Retry when it finishes. After interruption, inspect the Delivery and event log before removing a stale .workflow-mutation.lock directory.');
-        }
-        await delay(20);
-      }
-    }
-    try {
-      return await operation();
-    } finally {
-      await rmdir(lock);
-    }
+    if (!createDirectory && !await pathExists(directory)) await getDelivery(id);
+    return withWorkflowLock(root, directory, id, operation);
   }
 
   function deliveryMutation<I extends DeliveryRef, T>(operation: (input: I) => Promise<T>): (input: I) => Promise<T> {
-    return (input) => withDeliveryMutation(parseDeliveryId(input.deliveryId), () => operation(input));
+    return (input) => withDeliveryMutation(parseDeliveryId(input.deliveryId), async () => {
+      const delivery = await getDelivery(input.deliveryId);
+      if (recoverWorkflowWrite(delivery, await events.read(delivery.id))) {
+        throw new DomainError('WORKFLOW_WRITE_INTERRUPTED', `Run sdd repair ${delivery.id} --apply before changing this Delivery.`);
+      }
+      return operation(input);
+    });
+  }
+
+  async function setExecutionDefaults(input: { method?: ExecutionMethod; delegation?: ExecutionDelegation }): Promise<ProjectConfig> {
+    if ((input.method !== undefined && !executionMethods.includes(input.method)) || (input.delegation !== undefined && !executionDelegations.includes(input.delegation))) {
+      throw new DomainError('EXECUTION_CHOICE_INVALID', 'Unsupported execution defaults.');
+    }
+    const current = await readProjectConfig(root);
+    const updated: ProjectConfig = { ...current, execution: {
+      method: input.method ?? current.execution.method,
+      delegation: input.delegation ?? current.execution.delegation,
+    } };
+    await writeProjectConfig(root, updated);
+    return updated;
+  }
+
+  function specDependencies(delivery: DeliveryMetadata, id: SpecId, input: readonly string[]): SpecId[] {
+    const dependencies = [...new Set(input.map(parseSpecId))];
+    if (dependencies.includes(id)) throw new DomainError('SPEC_SELF_DEPENDENCY', `Spec Pack cannot depend on itself: ${id}`);
+    const knownIds = new Set(delivery.specs.map((spec) => spec.id));
+    if (dependencies.some((dependency) => !knownIds.has(dependency))) {
+      throw new DomainError('SPEC_DEPENDENCY_UNKNOWN', 'Spec Pack dependencies must already exist');
+    }
+    return dependencies;
+  }
+
+  function criteriaIds(criteria: readonly string[]): string[] {
+    if (criteria.some((criterion) => !/^AC-\d+$/.test(criterion))) throw new DomainError('SPEC_AC_INVALID', 'Acceptance criteria must use AC-<number> identifiers');
+    return [...new Set(criteria)];
   }
 
   return {
@@ -453,17 +486,15 @@ function errorMessage(error: unknown): string {
 
     async assessDesign(input): Promise<DesignDecision> {
       const delivery = await getDelivery(input.deliveryId);
-      if (delivery.type !== 'FEATURE_CHANGE') {
-        return { required: true, reason: input.reason, recommendation: 'RECOMMENDED', impacts: [...input.impacts] };
-      }
       if (!input.reason.trim()) throw new DomainError('DESIGN_ASSESSMENT_REASON_REQUIRED', 'Design assessment reason is required');
       if (input.impacts.some((impact) => !(designImpacts as readonly string[]).includes(impact))) {
         throw new DomainError('DESIGN_IMPACT_INVALID', 'Design assessment includes an unsupported impact');
       }
+      const required = delivery.type === 'APPLICATION_INIT';
       return {
-        required: false,
+        required,
         reason: input.reason.trim(),
-        recommendation: input.impacts.length > 0 ? 'RECOMMENDED' : 'NOT_RECOMMENDED',
+        recommendation: required || input.impacts.length > 0 ? 'RECOMMENDED' : 'NOT_RECOMMENDED',
         impacts: [...input.impacts],
       };
     },
@@ -485,13 +516,12 @@ function errorMessage(error: unknown): string {
         confirmation: input.confirmation,
       };
       const updated: DeliveryMetadata = { ...delivery, design: decision };
-      await deliveries.save(updated);
-      await events.append({
+      await recordWorkflowWrite(delivery, updated, [{
         type: 'design.decided',
         deliveryId: delivery.id,
         occurredAt: new Date().toISOString(),
         metadata: { ...decision, actorType: 'human' },
-      });
+      }]);
       return { ok: true };
     }),
 
@@ -506,41 +536,84 @@ function errorMessage(error: unknown): string {
       }
       if (delivery.state === 'DONE' || delivery.state === 'CHECK') throw new DomainError('EXECUTION_SELECTION_NOT_ALLOWED', 'Select before completing implementation.');
       const execution = { method: input.method, delegation: input.delegation, selectedBy: input.selectedBy.trim(), selectedAt: new Date().toISOString(), ...(input.reason ? { reason: input.reason } : {}) };
-      await deliveries.save({ ...delivery, execution });
-      await events.append({ type: 'execution.selected', deliveryId: delivery.id, occurredAt: execution.selectedAt, metadata: { ...execution, actorType: 'human' } });
+      await recordWorkflowWrite(delivery, { ...delivery, execution }, [{ type: 'execution.selected', deliveryId: delivery.id, occurredAt: execution.selectedAt, metadata: { ...execution, actorType: 'human' } }]);
       return { ok: true };
     }),
 
-    async setExecutionDefaults(input): Promise<ProjectConfig> {
-      if ((input.method !== undefined && !executionMethods.includes(input.method)) || (input.delegation !== undefined && !executionDelegations.includes(input.delegation))) {
-        throw new DomainError('EXECUTION_CHOICE_INVALID', 'Unsupported execution defaults.');
-      }
-      const current = await readProjectConfig(root);
-      const updated: ProjectConfig = { ...current, execution: {
-        method: input.method ?? current.execution.method,
-        delegation: input.delegation ?? current.execution.delegation,
-      } };
-      await writeProjectConfig(root, updated);
-      return updated;
-    },
+    setExecutionDefaults,
 
     createSpecPack: deliveryMutation(async (input: CreateSpecPackInput): Promise<CommandResult> => {
       const delivery = await getDelivery(input.deliveryId);
       if (delivery.state !== 'SPEC') throw new DomainError('SPEC_CREATION_NOT_ALLOWED', 'Spec Packs can only be created while Delivery state is SPEC');
       const id = parseSpecId(input.id);
-      if (!input.title.trim()) throw new DomainError('SPEC_TITLE_REQUIRED', 'Spec Pack title is required');
+      if (!input.title.trim() || /[\r\n]/.test(input.title.trim())) throw new DomainError('SPEC_TITLE_REQUIRED', 'A single-line Spec Pack title is required.');
       if (delivery.specs.some((spec) => spec.id === id)) throw new DomainError('SPEC_ID_DUPLICATE', `Spec Pack already exists: ${id}`);
-      const dependencies = [...new Set((input.dependencies ?? []).map(parseSpecId))];
-      if (dependencies.includes(id)) throw new DomainError('SPEC_SELF_DEPENDENCY', `Spec Pack cannot depend on itself: ${id}`);
-      const knownIds = new Set(delivery.specs.map((spec) => spec.id));
-      if (dependencies.some((dependency) => !knownIds.has(dependency))) throw new DomainError('SPEC_DEPENDENCY_UNKNOWN', 'Spec Pack dependencies must already exist');
-      const acceptanceCriteria = input.acceptanceCriteria ?? [];
-      if (acceptanceCriteria.some((criterion) => !/^AC-\d+$/.test(criterion))) throw new DomainError('SPEC_AC_INVALID', 'Acceptance criteria must use AC-<number> identifiers');
+      const dependencies = specDependencies(delivery, id, input.dependencies ?? []);
+      const acceptanceCriteria = criteriaIds(input.acceptanceCriteria ?? ['AC-001']);
       const spec = { id, title: input.title.trim(), state: 'READY' as const, dependencies, acceptanceCriteria };
       const updated = { ...delivery, specs: [...delivery.specs, spec] };
-      await artifacts.createSpecTemplate(delivery.id, id, acceptanceCriteria, dependencies);
-      await deliveries.save(updated);
-      await events.append({ type: 'spec.created', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { specId: id } });
+      const path = artifacts.path({ deliveryId: delivery.id, specId: id, kind: 'spec' });
+      await assertProjectPath(root, path, 'file');
+      if (await pathExists(path)) throw Object.assign(new Error('Spec artifact already exists.'), { code: 'EEXIST' });
+      await recordWorkflowWrite(delivery, updated, [{ type: 'spec.created', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { specId: id, spec } }]);
+      return { ok: true };
+    }),
+
+    updateSpecPack: deliveryMutation(async (input: UpdateSpecPackInput): Promise<CommandResult> => {
+      const delivery = await getDelivery(input.deliveryId);
+      if (delivery.state !== 'SPEC') throw new DomainError('SPEC_UPDATE_NOT_ALLOWED', 'Spec Packs can only be updated while Delivery state is SPEC.');
+      const id = parseSpecId(input.id);
+      const spec = delivery.specs.find((candidate) => candidate.id === id);
+      if (!spec) throw new DomainError('SPEC_NOT_FOUND', `Spec Pack not found: ${id}`);
+      const title = input.title?.trim() ?? spec.title;
+      if (!title || /[\r\n]/.test(title)) throw new DomainError('SPEC_TITLE_REQUIRED', 'A single-line Spec Pack title is required.');
+      const dependencies = input.dependencies === undefined ? spec.dependencies : specDependencies(delivery, id, input.dependencies);
+      const reference = { deliveryId: delivery.id, specId: id, kind: 'spec' } as const;
+      const markdown = await artifacts.read(reference);
+      const documentedCriteria = extractSpecAcceptanceCriteria(markdown);
+      const acceptanceCriteria = input.acceptanceCriteria === undefined ? spec.acceptanceCriteria : criteriaIds(input.acceptanceCriteria);
+      if (input.acceptanceCriteria !== undefined && (documentedCriteria.length !== acceptanceCriteria.length ||
+          documentedCriteria.some((criterion) => !acceptanceCriteria.includes(criterion)))) {
+        throw new DomainError('SPEC_AC_METADATA_MISMATCH', 'Use the same Acceptance Criteria IDs documented in spec.md.');
+      }
+      const updatedSpec = { ...spec, title, dependencies, acceptanceCriteria };
+      const specs = delivery.specs.map((candidate) => candidate.id === id ? updatedSpec : candidate);
+      if (findDependencyCycle(new Map(specs.map((candidate) => [candidate.id, candidate.dependencies])))) {
+        throw new DomainError('SPEC_DEPENDENCY_CYCLE', 'Spec Pack dependencies cannot contain a cycle.');
+      }
+
+      const rewriteTitle = title !== spec.title;
+      const rewriteDependencies = input.dependencies !== undefined;
+      if (rewriteDependencies && !markdownSections(visibleMarkdown(markdown), (heading) => heading === 'Dependencies').length) {
+        throw new DomainError('SPEC_CONTENT_INVALID', 'Add a Dependencies section to spec.md before updating its dependencies.');
+      }
+      const updatedMarkdown = specMarkdownWithMetadata(markdown, updatedSpec, { rewriteTitle, rewriteDependencies });
+      await recordWorkflowWrite(delivery, { ...delivery, specs }, [{
+        type: 'spec.updated', deliveryId: delivery.id, occurredAt: new Date().toISOString(),
+        metadata: {
+          specId: id, spec: updatedSpec,
+          ...(updatedMarkdown !== markdown ? { rewriteTitle, rewriteDependencies, previousArtifactHash: sha256(markdown), artifactHash: sha256(updatedMarkdown) } : {}),
+        },
+      }]);
+      return { ok: true };
+    }),
+
+    removeSpecPack: deliveryMutation(async (input: SpecPackRef): Promise<CommandResult> => {
+      const delivery = await getDelivery(input.deliveryId);
+      if (delivery.state !== 'SPEC') throw new DomainError('SPEC_REMOVAL_NOT_ALLOWED', 'Spec Packs can only be removed while Delivery state is SPEC.');
+      const id = parseSpecId(input.id);
+      if (!delivery.specs.some((spec) => spec.id === id)) throw new DomainError('SPEC_NOT_FOUND', `Spec Pack not found: ${id}`);
+      const dependents = delivery.specs.filter((spec) => spec.dependencies.includes(id));
+      if (dependents.length) throw new DomainError('SPEC_HAS_DEPENDENTS', `Update dependencies before removing ${id}: ${dependents.map((spec) => spec.id).join(', ')}.`);
+      const path = specDirectory(root, delivery.id, id);
+      const archive = join(path, '..', '.removed');
+      await assertProjectPath(root, path, 'directory');
+      await assertProjectPath(root, archive, 'directory');
+      if (!await pathExists(path)) throw new DomainError('ARTIFACT_MISSING', `Spec directory is missing: ${id}`);
+      const archivedId = `${id}-${Date.now()}-${randomUUID()}`;
+      await recordWorkflowWrite(delivery, { ...delivery, specs: delivery.specs.filter((spec) => spec.id !== id) }, [{
+        type: 'spec.removed', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { specId: id, archivedId },
+      }]);
       return { ok: true };
     }),
 
@@ -580,7 +653,7 @@ function errorMessage(error: unknown): string {
       if (input.expectedHash !== undefined && input.expectedHash !== hash) {
         throw new DomainError('APPROVAL_HASH_CHANGED', 'The artifact changed after preview. Review the current version and confirm again.');
       }
-      delivery.approvals[input.artifact] = {
+      const approval: Approval = {
         artifact: input.artifact,
         hash,
         actorType: 'human',
@@ -588,8 +661,11 @@ function errorMessage(error: unknown): string {
         approvedAt: new Date().toISOString(),
         confirmation: input.confirmation,
       };
-      await deliveries.save(delivery);
-      await events.append({ type: `${input.artifact}.approved`, deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { approvedBy, hash, confirmation: input.confirmation } });
+      const updated = { ...delivery, approvals: { ...delivery.approvals, [input.artifact]: approval } };
+      await recordWorkflowWrite(delivery, updated, [{
+        type: `${input.artifact}.approved`, deliveryId: delivery.id, occurredAt: approval.approvedAt,
+        metadata: { approvedBy, hash, confirmation: input.confirmation },
+      }]);
       return { ok: true };
     }),
 
@@ -605,21 +681,20 @@ function errorMessage(error: unknown): string {
           : await evaluateDesignGate({ delivery, artifacts });
         if (!gate.ok) return { accepted: false, advanced: false, deliveryState: delivery.state, findings: gate.findings };
         const hash = await artifacts.hash({ deliveryId: delivery.id, kind: input.kind });
-        await events.append({ type: 'artifact.submitted', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { kind: input.kind, hash } });
-        const nextState = nextDeliveryState(delivery);
-        if (!nextState) return { accepted: true, advanced: false, deliveryState: delivery.state, findings: [] };
-        const advanced = await advanceDelivery(delivery, nextState);
+        const advanced = await advanceDelivery(delivery, nextDeliveryState(delivery)!, {
+          type: 'artifact.submitted', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { kind: input.kind, hash },
+        });
         return { accepted: true, advanced: true, deliveryState: advanced.state, findings: [] };
       }
       if (input.kind === 'spec') {
-        if (!input.specId) throw new DomainError('SPEC_ID_REQUIRED', 'Spec submission requires a Spec Pack ID');
         if (delivery.state !== 'SPEC') throw new DomainError('SPEC_SUBMISSION_NOT_ALLOWED', 'Spec can only be submitted while Delivery state is SPEC');
-        if (!delivery.specs.some(({ id }) => id === input.specId)) throw new DomainError('SPEC_NOT_FOUND', `Spec Pack not found: ${input.specId}`);
+        if (input.specId && !delivery.specs.some(({ id }) => id === input.specId)) throw new DomainError('SPEC_NOT_FOUND', `Spec Pack not found: ${input.specId}`);
         const gate = await evaluateSpecGate({ delivery, artifacts });
         if (!gate.ok) return { accepted: false, advanced: false, deliveryState: delivery.state, findings: gate.findings };
-        const hash = await artifacts.hash({ deliveryId: delivery.id, specId: input.specId, kind: 'spec' });
-        await events.append({ type: 'artifact.submitted', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { kind: input.kind, specId: input.specId, hash } });
-        const advanced = await advanceDelivery(delivery, 'EXECUTION');
+        const hash = await artifacts.hashSpecSet(delivery);
+        const advanced = await advanceDelivery(delivery, 'EXECUTION', {
+          type: 'artifact.submitted', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { kind: input.kind, hash },
+        });
         return { accepted: true, advanced: true, deliveryState: advanced.state, findings: [] };
       }
       if (input.kind === 'plan') {
@@ -632,12 +707,15 @@ function errorMessage(error: unknown): string {
         const gate = await evaluatePlanGate({ delivery, specId: spec.id, artifacts });
         if (!gate.ok) return { accepted: false, advanced: false, deliveryState: delivery.state, specState: spec.state, findings: gate.findings };
         const hash = await artifacts.hash({ deliveryId: delivery.id, specId: spec.id, kind: 'plan' });
-        await events.append({ type: 'artifact.submitted', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { kind: input.kind, specId: spec.id, hash } });
-        const progressed = { ...spec, state: 'CODE' as const };
+        const planState = transitionSpec(spec.state, 'PLAN');
+        const progressed = { ...spec, state: transitionSpec(planState, 'CODE') };
         const updated = { ...delivery, specs: delivery.specs.map((candidate) => candidate.id === spec.id ? progressed : candidate) };
-        await deliveries.save(updated);
-        await events.append({ type: 'spec.transitioned', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { specId: spec.id, previousState: 'READY', nextState: 'PLAN' } });
-        await events.append({ type: 'spec.transitioned', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { specId: spec.id, previousState: 'PLAN', nextState: 'CODE' } });
+        const identity = { deliveryId: delivery.id, occurredAt: new Date().toISOString() };
+        await recordWorkflowWrite(delivery, updated, [
+          { ...identity, type: 'artifact.submitted', metadata: { kind: input.kind, specId: spec.id, hash } },
+          { ...identity, type: 'spec.transitioned', metadata: { specId: spec.id, previousState: spec.state, nextState: planState } },
+          { ...identity, type: 'spec.transitioned', metadata: { specId: spec.id, previousState: planState, nextState: progressed.state } },
+        ]);
         return { accepted: true, advanced: true, deliveryState: updated.state, specState: 'CODE', findings: [] };
       }
       if (input.kind === 'check') {
@@ -646,9 +724,9 @@ function errorMessage(error: unknown): string {
           const gate = await evaluateDeliveryCheckGate({ delivery, artifacts, evidence: input.evidence });
           if (!gate.ok) return { accepted: false, advanced: false, deliveryState: delivery.state, findings: gate.findings };
           const hash = await artifacts.hash({ deliveryId: delivery.id, kind: 'check' });
-          await events.append({ type: 'artifact.submitted', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { kind: input.kind, hash } });
-          const advanced = await advanceDelivery(delivery, 'DONE');
-          await events.append({ type: 'delivery.completed', deliveryId: advanced.id, occurredAt: new Date().toISOString() });
+          const advanced = await advanceDelivery(delivery, 'DONE', {
+            type: 'artifact.submitted', deliveryId: delivery.id, occurredAt: new Date().toISOString(), metadata: { kind: input.kind, hash },
+          });
           return { accepted: true, advanced: true, deliveryState: advanced.state, findings: [] };
         }
         const spec = delivery.specs.find((candidate) => candidate.id === input.specId);
@@ -664,13 +742,9 @@ function errorMessage(error: unknown): string {
         }
         const evidence = input.evidence;
         const evidenceFindings: GateFinding[] = [];
-        const validEvidence = (value: string | undefined) => {
-          const text = value?.trim();
-          return Boolean(text && !/^(?:FAIL(?:ED)?|ERROR|BLOCKED)\b/i.test(text));
-        };
-        if (!evidence?.tests?.length || !evidence.tests.every(validEvidence)) evidenceFindings.push({ code: 'CHECK_TEST_EVIDENCE_MISSING', message: 'Check requires valid test evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide at least one non-blank, passing test evidence item.' });
-        if (!validEvidence(evidence?.build)) evidenceFindings.push({ code: 'CHECK_BUILD_EVIDENCE_MISSING', message: 'Check requires valid build evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide non-blank, passing build evidence.' });
-        if (!evidence?.staticChecks?.length || !evidence.staticChecks.every(validEvidence)) evidenceFindings.push({ code: 'CHECK_STATIC_EVIDENCE_MISSING', message: 'Check requires valid static-check evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide passing, non-blank static-check evidence.' });
+        if (!evidence?.tests?.length || !evidence.tests.every(hasPassingSpecEvidence)) evidenceFindings.push({ code: 'CHECK_TEST_EVIDENCE_MISSING', message: 'Check requires valid test evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide at least one non-blank, passing test evidence item.' });
+        if (!hasPassingSpecEvidence(evidence?.build)) evidenceFindings.push({ code: 'CHECK_BUILD_EVIDENCE_MISSING', message: 'Check requires valid build evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide non-blank, passing build evidence.' });
+        if (!evidence?.staticChecks?.length || !evidence.staticChecks.every(hasPassingSpecEvidence)) evidenceFindings.push({ code: 'CHECK_STATIC_EVIDENCE_MISSING', message: 'Check requires valid static-check evidence.', artifact: `${spec.id}/check.md`, nextStep: 'Provide passing, non-blank static-check evidence.' });
         if (reviewCapabilityFor(input.capabilities) === 'unsupported') evidenceFindings.push({ code: 'INDEPENDENT_REVIEW_UNAVAILABLE', message: 'The host explicitly reports no independent review subagent capability.', artifact: `${spec.id}/check.md`, nextStep: 'Use a host with independent subagent review support; self-review is not a substitute.' });
         const gate = checkSnapshot === undefined
           ? { ok: false as const, findings: [{ code: 'CHECK_ARTIFACT_MISSING', message: 'Check artifact is missing.', artifact: `${spec.id}/check.md`, nextStep: 'Create check.md with fresh verification evidence.' }] }
@@ -681,10 +755,11 @@ function errorMessage(error: unknown): string {
           return { accepted: false, advanced: false, deliveryState: delivery.state, specState: spec.state, findings };
         }
         const hash = sha256(checkSnapshot);
-        const updated = { ...delivery, specs: delivery.specs.map((candidate) => candidate.id === spec.id ? { ...candidate, state: 'DONE' as const, reviewCheckHash: hash } : candidate) };
+        const checkState = transitionSpec(spec.state, 'CHECK');
+        const doneSpec = { ...spec, state: transitionSpec(checkState, 'DONE'), reviewCheckHash: hash };
+        const updated = { ...delivery, specs: delivery.specs.map((candidate) => candidate.id === spec.id ? doneSpec : candidate) };
         const deliveryAdvanced = updated.specs.every((candidate) => candidate.state === 'DONE');
         if (deliveryAdvanced) updated.state = transitionDelivery(updated.state, 'CHECK');
-        await deliveries.save(updated);
         const identity = { deliveryId: updated.id, occurredAt: new Date().toISOString() };
         const history: WorkflowEvent[] = [
           { ...identity, type: 'artifact.submitted', metadata: { kind: input.kind, specId: spec.id, hash } },
@@ -693,7 +768,7 @@ function errorMessage(error: unknown): string {
           { ...identity, type: 'spec.transitioned', metadata: { specId: spec.id, previousState: 'CHECK', nextState: 'DONE' } },
         ];
         if (deliveryAdvanced) history.push({ ...identity, type: 'delivery.transitioned', previousState: 'EXECUTION', nextState: 'CHECK' });
-        await events.appendMany(updated.id, history);
+        await recordWorkflowWrite(delivery, updated, history);
         return { accepted: true, advanced: true, deliveryState: updated.state, specState: 'DONE', findings: [] };
       }
       throw new DomainError('SUBMISSION_KIND_UNSUPPORTED', `Submission kind is not implemented: ${input.kind}`);
@@ -713,7 +788,7 @@ function errorMessage(error: unknown): string {
     },
 
     async verifyRepository(input): Promise<AuditResult> {
-      return auditRepository({ root, mode: input.mode });
+      return auditRepository({ root, ...input });
     },
 
     async doctor(input = {}): Promise<DoctorResult> {
@@ -909,7 +984,7 @@ function errorMessage(error: unknown): string {
           approvalsCurrent[artifact] = false;
         }
       }
-      const next = await nextFor(delivery);
+      const next = await nextFor(delivery, undefined, input.config);
       return { delivery, activity, activeSpec, next, approvalsCurrent };
     },
 
@@ -930,13 +1005,10 @@ function errorMessage(error: unknown): string {
     },
 
     async setExecutionStrategy(input): Promise<ProjectConfig> {
-      if (!(['auto', 'inline', 'subagent'] as readonly unknown[]).includes(input.strategy)) {
+      if (!executionDelegations.includes(input.strategy)) {
         throw new DomainError('EXECUTION_STRATEGY_UNSUPPORTED', `Unsupported execution strategy: ${String(input.strategy)}`);
       }
-      const current = await readProjectConfig(root);
-      const updated: ProjectConfig = { ...current, execution: { ...current.execution, delegation: input.strategy } };
-      await writeProjectConfig(root, updated);
-      return updated;
+      return setExecutionDefaults({ delegation: input.strategy });
     },
 
     async setCheckPreset(input): Promise<ProjectConfig> {
@@ -959,21 +1031,46 @@ function errorMessage(error: unknown): string {
         join(root, 'sdd', 'deliveries', deliveryId, 'specs'),
       ];
       await assertRepairPathsSafe(safetyPaths);
-      await getDelivery(deliveryId);
-      const relativePaths = [
-        '.sdd',
-        join('sdd', 'deliveries', deliveryId, 'specs'),
-      ];
-      const actions: string[] = [];
-      for (const relativePath of relativePaths) {
-        if (!(await pathExists(join(root, relativePath)))) actions.push(relativePath.replaceAll('\\', '/'));
-      }
-      if (input.apply) {
-        for (const relativePath of actions) {
-          await mkdir(join(root, relativePath), { recursive: true, mode: 0o755 });
+      const directory = deliveryDirectory(root, deliveryId);
+      const lock = join(directory, '.workflow-mutation.lock');
+      const restore = async (actions: string[], apply: boolean): Promise<RepairResult> => {
+        const delivery = await getDelivery(deliveryId);
+        const history = await events.read(deliveryId);
+        const interrupted = await findInterruptedWorkflowWrite(root, delivery, history);
+        const relativePaths = ['.sdd', join('sdd', 'deliveries', deliveryId, 'specs')];
+        for (const relativePath of relativePaths) {
+          if (!await pathExists(join(root, relativePath))) {
+            actions.push(relativePath.replaceAll('\\', '/'));
+            if (apply) await mkdir(join(root, relativePath), { recursive: true, mode: 0o755 });
+          }
         }
+        if (interrupted) {
+          actions.push('Reconcile delivery.yaml with the recorded workflow operation.');
+          if (apply) {
+            if (!await applySpecMutationArtifacts(root, deliveryId, interrupted.batch, true)) {
+              throw new DomainError('WORKFLOW_REPAIR_UNSAFE', 'The Spec artifacts have changed. Inspect the event log before repairing manually.');
+            }
+            await deliveries.save(interrupted.updated);
+          }
+        } else if (recoverWorkflowWrite(delivery, history)) {
+          return { applied: apply, actions, findings: [diagnosticFinding(
+            'WORKFLOW_REPAIR_UNSAFE', 'The interrupted operation could not be reconciled with the repository.',
+            'delivery.yaml', 'Inspect the event log and artifacts before repairing manually.',
+          )] };
+        }
+        const audit = interrupted ? undefined : await auditDelivery({ root, delivery, mode: 'hook' });
+        const findings = audit?.findings.filter(({ code }) =>
+          code.startsWith('EVENT_') || code.endsWith('_EVENT_MISMATCH') || code === 'EXECUTION_SELECTION_EVENT_INVALID') ?? [];
+        return { applied: apply, actions, findings };
+      };
+      const actions: string[] = [];
+      if (!input.apply) {
+        if (await expiredWorkflowLock(root, lock)) actions.push('Clear the expired workflow lock.');
+        return restore(actions, false);
       }
-      return { applied: input.apply === true, actions, findings: [] };
+      await getDelivery(deliveryId);
+      if (await clearExpiredWorkflowLock(root, lock)) actions.push('Clear the expired workflow lock.');
+      return withDeliveryMutation(deliveryId, () => restore(actions, true));
     },
 
     async getNext(input): Promise<NextResult> {

@@ -1,4 +1,5 @@
-import { readFile, stat } from 'node:fs/promises';
+import { lstat, open, readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 import {
   ArtifactStore,
@@ -8,7 +9,7 @@ import {
   requirementPath,
   specDirectory,
 } from '../artifacts/artifact-store.js';
-import { detectCheckPreset } from '../config/project-config.js';
+import { defaultProjectConfig, detectCheckPreset, type ProjectConfig } from '../config/project-config.js';
 import { DomainError } from '../domain/errors.js';
 import {
   parseDeliveryId,
@@ -26,9 +27,6 @@ import { coverageFindingIds, requirementIds } from '../gates/coverage.js';
 import { evaluateDesignGate, evaluateRequirementGate } from '../gates/requirements.js';
 import {
   evaluateCheckGate,
-  evaluateDeliveryCheckGate,
-  evaluatePlanGate,
-  evaluateSpecGate,
   extractSpecAcceptanceCriteria,
 } from '../gates/specs.js';
 import type { GateFinding, GateResult } from '../gates/types.js';
@@ -78,6 +76,7 @@ export type UiSpecView = {
     status: UiNodeStatus;
     statusText: string;
     tasks: UiPlanTaskView[];
+    tracksProgress: boolean;
     changedFiles: number;
     updatedAt: string;
   };
@@ -125,6 +124,7 @@ export type UiDeliveryView = {
   type: DeliveryType;
   state: DeliveryState;
   activity: Activity;
+  updating: boolean;
   simpleStatus: { key: UiSimpleStatusKey; label: string; status: UiNodeStatus };
   updatedAt: string;
   updatedBy: string;
@@ -190,6 +190,7 @@ export type UiWorkspaceSnapshot = {
   };
   deliveries: UiDeliveryView[];
   invalid: InvalidDeliveryItem[];
+  configError?: { code: string; message: string };
 };
 
 const DESIGN_REQUIRED_SECTIONS = [
@@ -202,8 +203,7 @@ function formatTimestamp(isoOrDate?: string | Date): string {
   if (!isoOrDate) return '—';
   const date = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
   if (Number.isNaN(date.getTime())) return String(isoOrDate).slice(0, 16);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return date.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
 }
 
 function shortHash(hash: string): string {
@@ -211,12 +211,16 @@ function shortHash(hash: string): string {
   return `sha256:${hash.slice(7, 15)}`;
 }
 
-async function safeReadFileMeta(root: string, absolutePath: string): Promise<{ exists: boolean; content: string; mtime?: Date }> {
+async function safeReadFileMeta(root: string, absolutePath: string): Promise<{ exists: boolean; content: string; mtime?: Date; unsafe?: boolean }> {
   try {
     await assertProjectPath(root, absolutePath, 'file');
-    const [content, info] = await Promise.all([readFile(absolutePath, 'utf8'), stat(absolutePath)]);
+    const [content, info] = await Promise.all([readFile(absolutePath, 'utf8'), lstat(absolutePath)]);
     return { exists: true, content, mtime: info.mtime };
-  } catch {
+  } catch (error) {
+    if (error instanceof DomainError && error.code === 'PROJECT_PATH_UNSAFE') {
+      return { exists: false, content: '', unsafe: true };
+    }
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return { exists: false, content: '' };
   }
 }
@@ -253,13 +257,14 @@ function toBlockerViews(findings?: readonly GateFinding[]): UiBlockerView[] {
   }));
 }
 
-function extractPlanTasks(markdown: string, specState: SpecState): { tasks: UiPlanTaskView[]; changedFiles: number } {
-  if (!markdown.trim()) return { tasks: [], changedFiles: 0 };
+function extractPlanTasks(markdown: string, specState: SpecState): { tasks: UiPlanTaskView[]; changedFiles: number; hasCheckboxes: boolean } {
+  if (!markdown.trim()) return { tasks: [], changedFiles: 0, hasCheckboxes: false };
   const visible = visibleMarkdown(markdown);
   const tasks: UiPlanTaskView[] = [];
 
   // 1. Prefer explicit checkbox items if present
-  const checkMatches = [...visible.matchAll(/^[ \t]*[-*+]\s+\[([ xX])\]\s+(.+)$/gm)];
+  const sections = markdownSections(visible, (title) => /^Task\b/i.test(title), 3);
+  const checkMatches = sections.flatMap(({ body }) => [...body.matchAll(/^[ \t]*[-*+]\s+\[([ xX])\]\s+(.+)$/gm)]);
   if (checkMatches.length > 0) {
     let seenOpen = false;
     for (const m of checkMatches) {
@@ -276,9 +281,7 @@ function extractPlanTasks(markdown: string, specState: SpecState): { tasks: UiPl
     }
   } else {
     // 2. Fallback to ### Task ... headings from SDD plan template
-    const headingMatches = [...visible.matchAll(/^###\s+(Task\b[^\n]*)$/gim)];
-    headingMatches.forEach((m, index) => {
-      const name = m[1]!.trim();
+    sections.forEach(({ title: name }, index) => {
       const state: UiPlanTaskView['state'] = specState === 'DONE' || specState === 'CHECK'
         ? 'done'
         : specState === 'CODE' && index === 0
@@ -296,7 +299,7 @@ function extractPlanTasks(markdown: string, specState: SpecState): { tasks: UiPl
       fileRefs.add(candidate);
     }
   }
-  return { tasks, changedFiles: fileRefs.size };
+  return { tasks, changedFiles: fileRefs.size, hasCheckboxes: checkMatches.length > 0 };
 }
 
 function parseCheckStatus(markdown: string, patterns: readonly RegExp[]): UiCheckItemState {
@@ -328,7 +331,7 @@ function extractReviewerInfo(markdown: string): { reviewer: string; blockingIssu
   return { reviewer, blockingIssues };
 }
 
-function summarizeEvent(event: WorkflowEvent): UiEventView {
+function summarizeEvent(event: WorkflowEvent, titles: ReadonlyMap<string, string>): UiEventView {
   const meta = event.metadata ?? {};
   const actor = String(meta.approvedBy ?? meta.selectedBy ?? meta.actor ?? 'core-engine');
   let detail = '';
@@ -358,17 +361,39 @@ function summarizeEvent(event: WorkflowEvent): UiEventView {
       detail = `选择执行方式：${String(meta.method ?? '')} (${String(meta.delegation ?? '')})`;
       tone = 'primary';
       break;
-    case 'spec.created':
-      detail = `拆分 Spec Pack ${String(meta.specId ?? '')} · ${String(meta.title ?? '')}`;
-      tone = 'primary';
+    case 'spec.created': {
+      const id = String(meta.specId ?? '');
+      const title = titles.get(id);
+      detail = `拆分 Spec Pack ${id}${title ? ' · ' + title : ''}`;
+      break;
+    }
+    case 'spec.updated':
+      detail = `修改 Spec Pack ${String(meta.specId ?? '')}`;
+      break;
+    case 'spec.removed':
+      detail = `移除 Spec Pack ${String(meta.specId ?? '')}`;
       break;
     case 'delivery.transitioned':
     case 'spec.transitioned': {
-      const target = meta.specId ? `${String(meta.specId)} ` : '';
-      detail = `${target}${String(event.previousState ?? '')} → ${String(event.nextState ?? '')}`;
-      tone = event.nextState === 'DONE' ? 'success' : 'primary';
+      const spec = event.type === 'spec.transitioned';
+      const previous = spec ? meta.previousState : event.previousState;
+      const next = spec ? meta.nextState : event.nextState;
+      detail = `${spec ? String(meta.specId ?? '') + ' ' : ''}${String(previous ?? '')} → ${String(next ?? '')}`;
+      tone = next === 'DONE' ? 'success' : 'primary';
       break;
     }
+    case 'spec.reviewed':
+      detail = `${String(meta.specId ?? '')} 独立审查通过 · ${shortHash(String(meta.hash ?? ''))}`;
+      tone = 'success';
+      break;
+    case 'check.failed':
+      detail = `${String(meta.specId ?? '')} 检查未通过`;
+      tone = 'warning';
+      break;
+    case 'delivery.completed':
+      detail = '交付已完成';
+      tone = 'success';
+      break;
     case 'artifact.submitted':
       detail = `提交 ${String(meta.kind ?? 'artifact')}${meta.specId ? ` (${String(meta.specId)})` : ''}`;
       tone = meta.accepted === false ? 'warning' : 'success';
@@ -423,20 +448,26 @@ function posixRelativeDeliveryPath(deliveryId: DeliveryId, ...segments: string[]
   return posix.join('sdd', 'deliveries', deliveryId, ...segments);
 }
 
-async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<UiDeliveryView> {
+async function buildDeliveryView(root: string, deliveryId: DeliveryId, config: ProjectConfig): Promise<UiDeliveryView> {
   const service = createSddService({ root });
   const artifacts = new ArtifactStore(root);
+  const mutationInProgress = () => lstat(join(deliveryDirectory(root, deliveryId), '.workflow-mutation.lock'))
+    .then((info) => info.isDirectory(), () => false);
+  const updating = await mutationInProgress();
   const [inspection, rawEvents] = await Promise.all([
-    service.inspect({ deliveryId }),
+    service.inspect({ deliveryId, config }),
     service.events({ deliveryId }),
   ]);
-  const { delivery, activity, approvalsCurrent } = inspection;
+  const { delivery, activity, approvalsCurrent, next } = inspection;
+  const activeGate: GateResult = next.blockers.length ? { ok: false, findings: next.blockers } : { ok: true };
 
-  const sortedEvents = [...rawEvents].sort((a, b) => (a.occurredAt < b.occurredAt ? 1 : a.occurredAt > b.occurredAt ? -1 : 0));
-  const eventViews = sortedEvents.map(summarizeEvent);
+  const specTitles = new Map(delivery.specs.map((spec) => [spec.id, spec.title]));
+  // Stable sort preserves reverse log order for tied timestamps.
+  const sortedEvents = [...rawEvents].reverse().sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt));
+  const eventViews = sortedEvents.map((event) => summarizeEvent(event, specTitles));
   const latestEvent = sortedEvents[0];
-  const latestEventTime = latestEvent ? formatTimestamp(latestEvent.occurredAt) : undefined;
-  const latestEventActor = latestEvent ? summarizeEvent(latestEvent).actor : '—';
+  const latestEventTime = eventViews[0]?.time;
+  const latestEventActor = eventViews[0]?.actor ?? '—';
 
   // Read delivery-level markdown files
   const reqFile = await safeReadFileMeta(root, requirementPath(root, deliveryId));
@@ -445,7 +476,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
   const deliveryYamlFile = await safeReadFileMeta(root, join(deliveryDirectory(root, deliveryId), 'delivery.yaml'));
 
   const reqIds = requirementIds(reqFile.content);
-  const reqGate = await evaluateRequirementGate({ delivery, artifacts });
+  const reqGate = activity === 'REQUIREMENT' ? activeGate : await evaluateRequirementGate({ delivery, artifacts });
   const reqApproval = toApprovalView(delivery.approvals.requirement, approvalsCurrent.requirement);
   const reqPassed = reqGate.ok || delivery.state !== 'REQUIREMENT';
   const reqBlockers = delivery.state === 'REQUIREMENT' || !approvalsCurrent.requirement
@@ -481,7 +512,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
 
   // Design node view
   const designSkipped = delivery.type === 'FEATURE_CHANGE' && delivery.design?.required === false;
-  const designGate = await evaluateDesignGate({ delivery, artifacts });
+  const designGate = activity === 'DESIGN' ? activeGate : await evaluateDesignGate({ delivery, artifacts });
   const designApproval = toApprovalView(delivery.approvals.design, approvalsCurrent.design);
   const designVisible = visibleMarkdown(designFile.content);
   const presentDesignHeadings = new Set(markdownSections(designVisible, () => true).map((s) => s.title));
@@ -504,7 +535,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
     designStatusText = '等待需求批准';
   } else if (designApproval && !designApproval.valid) {
     designStatus = 'stale';
-    designStatusText = '审批失效 · 需重批';
+    designStatusText = '审批失效，文件在审批后被修改';
   } else if (designGate.ok || (delivery.state !== 'DESIGN' && designFile.exists)) {
     designStatus = 'done';
     designStatusText = `已批准 · ${matchedDesignSectionCount}/${DESIGN_REQUIRED_SECTIONS.length} 章节`;
@@ -530,7 +561,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
       const parsedAcs = extractSpecAcceptanceCriteria(specFile.content);
       const acs = parsedAcs.length > 0 ? parsedAcs : spec.acceptanceCriteria;
 
-      const { tasks, changedFiles } = extractPlanTasks(planFile.content, spec.state);
+      const { tasks, changedFiles, hasCheckboxes } = extractPlanTasks(planFile.content, spec.state);
       const doneTasks = tasks.filter((t) => t.state === 'done').length;
 
       let planStatus: UiNodeStatus;
@@ -540,7 +571,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
         planStatusText = tasks.length ? `编码完成 · ${doneTasks}/${tasks.length}` : '计划完成';
       } else if (spec.state === 'CODE') {
         planStatus = 'active';
-        planStatusText = tasks.length ? `编码中 · ${doneTasks}/${tasks.length}` : '编码进行中';
+        planStatusText = tasks.length ? (hasCheckboxes ? `编码中 · ${doneTasks}/${tasks.length}` : `${tasks.length} 个任务，进行中`) : '编码进行中';
       } else if (spec.state === 'PLAN' || planFile.exists) {
         planStatus = 'active';
         planStatusText = tasks.length ? `计划中 · ${doneTasks}/${tasks.length}` : '计划编写中';
@@ -550,9 +581,11 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
       }
 
       // Evaluate spec check gate only when relevant
-      const checkGate: GateResult = spec.state === 'CODE' || spec.state === 'CHECK' || checkFile.exists
-        ? await evaluateCheckGate({ delivery, artifacts, specId: spec.id })
-        : { ok: false, findings: [] };
+      const checkGate: GateResult = activity === 'CHECK' && inspection.activeSpec?.id === spec.id
+        ? activeGate
+        : spec.state === 'CODE' || spec.state === 'CHECK' || (spec.state !== 'DONE' && checkFile.exists)
+          ? await evaluateCheckGate({ delivery, artifacts, specId: spec.id })
+          : { ok: true };
 
       const testsState = parseCheckStatus(checkFile.content, [/(?:^|\s)Tests?[ \t]*[:：|][ \t]*(PASS|FAIL(?:ED)?)/i]);
       const buildState = parseCheckStatus(checkFile.content, [/(?:^|\s)Build[ \t]*[:：|][ \t]*(PASS|FAIL(?:ED)?)/i]);
@@ -591,12 +624,6 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
         ? `${acs.slice(0, 3).join(' · ')} ${spec.state === 'DONE' ? 'PASS' : '待确认'}`
         : spec.state === 'DONE' ? '验收通过' : '待验证';
 
-      // Evaluate plan/spec gates for completeness without mutating anything
-      if (spec.state === 'PLAN' && !planFile.exists) {
-        void evaluatePlanGate;
-      }
-      void evaluateSpecGate;
-
       return {
         id: spec.id,
         title: spec.title,
@@ -606,14 +633,15 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
         deps: [...spec.dependencies],
         specPath: posixRelativeDeliveryPath(deliveryId, 'specs', spec.id, 'spec.md'),
         specExists: specFile.exists,
-        specSummary: extractFirstSummary(specFile.content, `${spec.title} 规格说明`),
+        specSummary: specFile.unsafe ? '路径不安全' : extractFirstSummary(specFile.content, `${spec.title} 规格说明`),
         specUpdatedAt: formatTimestamp(specFile.mtime ?? latestEvent?.occurredAt),
         plan: {
           path: posixRelativeDeliveryPath(deliveryId, 'specs', spec.id, 'plan.md'),
           exists: planFile.exists,
           status: planStatus,
-          statusText: planStatusText,
+          statusText: planFile.unsafe ? '路径不安全' : planStatusText,
           tasks,
+          tracksProgress: hasCheckboxes || spec.state === 'CHECK' || spec.state === 'DONE',
           changedFiles,
           updatedAt: formatTimestamp(planFile.mtime ?? latestEvent?.occurredAt),
         },
@@ -621,7 +649,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
           path: posixRelativeDeliveryPath(deliveryId, 'specs', spec.id, 'check.md'),
           exists: checkFile.exists,
           status: checkStatus,
-          statusText: checkStatusText,
+          statusText: checkFile.unsafe ? '路径不安全' : checkStatusText,
           tests: spec.state === 'DONE' && testsState === 'pending' ? 'pass' : testsState,
           build: spec.state === 'DONE' && buildState === 'pending' ? 'pass' : buildState,
           staticCheck: spec.state === 'DONE' && staticState === 'pending' ? 'pass' : staticState,
@@ -637,9 +665,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
   );
 
   // Delivery-level check
-  const delCheckGate: GateResult = delivery.state === 'CHECK' || delCheckFile.exists
-    ? await evaluateDeliveryCheckGate({ delivery, artifacts })
-    : { ok: false, findings: [] };
+  const delCheckGate: GateResult = delivery.state === 'CHECK' ? activeGate : { ok: true };
 
   const integrationState = parseCheckStatus(delCheckFile.content, [/(?:Local\s+)?Integration(?:\s+Verification)?[ \t]*[:：|][ \t]*(PASS|FAIL(?:ED)?)/i]);
   const regressionState = parseCheckStatus(delCheckFile.content, [/Regression(?:\s+Verification)?[ \t]*[:：|][ \t]*(PASS|FAIL(?:ED)?)/i]);
@@ -665,11 +691,9 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
   }
 
   const coveredSpecsReqs = new Set(specViews.flatMap((s) => s.reqs));
-  const coveragePct = delivery.state === 'DONE'
-    ? '100%'
-    : reqIds.length === 0
-      ? (specViews.length > 0 ? '100%' : '0%')
-      : `${Math.round((reqIds.filter((r) => coveredSpecsReqs.has(r)).length / reqIds.length) * 100)}%`;
+  const coveragePct = reqIds.length === 0
+    ? '未定义需求编号'
+    : `${Math.round((reqIds.filter((r) => coveredSpecsReqs.has(r)).length / reqIds.length) * 100)}%`;
 
   // Collect all .md files for Delivery Document Preview
   const markdownFiles: UiMarkdownFileEntry[] = [
@@ -681,7 +705,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
       path: posixRelativeDeliveryPath(deliveryId, 'requirement.md'),
       exists: reqFile.exists,
       status: reqStatus,
-      statusText: reqStatusText,
+      statusText: reqFile.unsafe ? '路径不安全' : reqStatusText,
       approval: reqApproval,
       updatedAt: formatTimestamp(reqFile.mtime ?? delivery.approvals.requirement?.approvedAt),
     },
@@ -693,7 +717,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
       path: posixRelativeDeliveryPath(deliveryId, 'design.md'),
       exists: designFile.exists,
       status: designStatus,
-      statusText: designStatusText,
+      statusText: designFile.unsafe ? '路径不安全' : designStatusText,
       approval: designApproval,
       updatedAt: formatTimestamp(designFile.mtime ?? delivery.approvals.design?.approvedAt),
     },
@@ -705,7 +729,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
       path: posixRelativeDeliveryPath(deliveryId, 'check.md'),
       exists: delCheckFile.exists,
       status: delCheckStatus,
-      statusText: delCheckStatusText,
+      statusText: delCheckFile.unsafe ? '路径不安全' : delCheckStatusText,
       approval: null,
       updatedAt: formatTimestamp(delCheckFile.mtime),
     },
@@ -724,7 +748,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
         path: sp.specPath,
         exists: sp.specExists,
         status: spStatus,
-        statusText: sp.state,
+        statusText: !sp.specExists && sp.specSummary === '路径不安全' ? sp.specSummary : sp.state,
         approval: null,
         updatedAt: sp.specUpdatedAt,
       },
@@ -767,6 +791,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
     type: delivery.type,
     state: delivery.state,
     activity,
+    updating: updating || await mutationInProgress(),
     simpleStatus,
     updatedAt,
     updatedBy: latestEventActor,
@@ -775,7 +800,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
       path: posixRelativeDeliveryPath(deliveryId, 'requirement.md'),
       exists: reqFile.exists,
       status: reqStatus,
-      statusText: reqStatusText,
+      statusText: reqFile.unsafe ? '路径不安全' : reqStatusText,
       reqs: reqIds,
       approval: reqApproval,
       summary: extractFirstSummary(reqFile.content, `共 ${reqIds.length} 项基线需求`),
@@ -791,7 +816,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
         : posixRelativeDeliveryPath(deliveryId, 'design.md'),
       exists: designFile.exists,
       status: designStatus,
-      statusText: designStatusText,
+      statusText: designFile.unsafe ? '路径不安全' : designStatusText,
       sections: designSkipped ? '跳过' : `${matchedDesignSectionCount} / ${DESIGN_REQUIRED_SECTIONS.length}`,
       reqCoverage: designSkipped ? '直达 Spec' : `${coveredDesignReqs} / ${reqIds.length}`,
       approval: designApproval,
@@ -808,7 +833,7 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
       path: posixRelativeDeliveryPath(deliveryId, 'check.md'),
       exists: delCheckFile.exists,
       status: delCheckStatus,
-      statusText: delCheckStatusText,
+      statusText: delCheckFile.unsafe ? '路径不安全' : delCheckStatusText,
       coverage: coveragePct,
       integration: delivery.state === 'DONE' && integrationState === 'pending' ? 'pass' : integrationState,
       regression: delivery.state === 'DONE' && regressionState === 'pending' ? 'pass' : regressionState,
@@ -824,34 +849,47 @@ async function buildDeliveryView(root: string, deliveryId: DeliveryId): Promise<
 
 export async function buildWorkspaceSnapshot(root: string): Promise<UiWorkspaceSnapshot> {
   const service = createSddService({ root });
-  const [listResult, checksPreset] = await Promise.all([
+  const [listResult, configResult] = await Promise.all([
     service.listDeliveries(),
-    service.getConfig().then((cfg) => detectCheckPreset(cfg.checks) ?? 'custom').catch(() => '未配置'),
+    service.getConfig().then((config) => ({ config, configError: undefined, configured: true })).catch(async (error: unknown) => {
+      const missing = await lstat(join(root, '.sdd/config.yaml')).then(() => false, (failure: NodeJS.ErrnoException) => failure.code === 'ENOENT');
+      const configError = missing ? undefined : {
+        code: 'PROJECT_CONFIG_INVALID',
+        message: error instanceof Error ? error.message : String(error),
+      };
+      return { config: defaultProjectConfig, configError, configured: false };
+    }),
   ]);
 
   const deliveries: UiDeliveryView[] = [];
   const invalid: InvalidDeliveryItem[] = [...listResult.invalid];
-
-  for (const item of listResult.deliveries) {
-    try {
-      deliveries.push(await buildDeliveryView(root, item.id));
-    } catch (error: unknown) {
-      invalid.push({
-        id: item.id,
-        path: posixRelativeDeliveryPath(item.id, 'delivery.yaml'),
-        code: error instanceof DomainError ? error.code : 'DELIVERY_READ_ERROR',
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
+  for (let offset = 0; offset < listResult.deliveries.length; offset += 4) {
+    const batch = listResult.deliveries.slice(offset, offset + 4);
+    const views = await Promise.allSettled(batch.map((item) => buildDeliveryView(root, item.id, configResult.config)));
+    views.forEach((view, index) => {
+      if (view.status === 'fulfilled') {
+        deliveries.push(view.value);
+      } else {
+        const id = batch[index]!.id;
+        const error: unknown = view.reason;
+        invalid.push({
+          id,
+          path: posixRelativeDeliveryPath(id, 'delivery.yaml'),
+          code: error instanceof DomainError ? error.code : 'DELIVERY_READ_ERROR',
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
   }
 
   return {
     generatedAt: new Date().toISOString(),
     workspace: {
       name: basename(root),
-      rootPath: root,
-      checksPreset,
+      rootPath: basename(root),
+      checksPreset: configResult.configured ? detectCheckPreset(configResult.config.checks) ?? 'custom' : '未配置',
     },
+    ...(configResult.configError ? { configError: configResult.configError } : {}),
     deliveries,
     invalid,
   };
@@ -879,8 +917,24 @@ export async function readDeliveryMarkdownFile(
   await assertProjectPath(root, absolutePath, 'file');
 
   try {
-    const content = await readFile(absolutePath, 'utf8');
-    return { exists: true, path: normalized, content };
+    const limit = 2 * 1024 * 1024;
+    const info = await lstat(absolutePath);
+    const tooLarge = () => new DomainError('ARTIFACT_TOO_LARGE', 'Markdown preview is limited to 2 MiB.');
+    if (info.size > limit) throw tooLarge();
+    const file = await open(absolutePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const buffer = Buffer.alloc(limit + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const { bytesRead } = await file.read(buffer, length, buffer.length - length, null);
+        if (!bytesRead) break;
+        length += bytesRead;
+      }
+      if (length > limit) throw tooLarge();
+      return { exists: true, path: normalized, content: buffer.toString('utf8', 0, length) };
+    } finally {
+      await file.close();
+    }
   } catch (error: unknown) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       return { exists: false, path: normalized, content: '' };

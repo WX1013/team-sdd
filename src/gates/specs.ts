@@ -101,6 +101,15 @@ function statusWithPrefix(line: string, prefix: string): CheckStatus | undefined
   return match[1].toUpperCase() === 'PASS' ? 'PASS' : 'FAIL';
 }
 
+export function hasPassingSpecEvidence(value: string | undefined): boolean {
+  if (!value) return false;
+  const direct = statusWithPrefix(value, '');
+  if (direct) return direct === 'PASS';
+  const labeled = statusWithPrefix(value, `(?:Tests?|Build|Static Checks?)${separator}`);
+  if (labeled) return labeled === 'PASS';
+  return value.trim().split(/[ \t]+/).at(-1)?.toUpperCase() === 'PASS';
+}
+
 function evaluateDeliveryResultLines(
   lines: readonly string[],
   key: DeliveryCheckKey,
@@ -190,6 +199,13 @@ export async function evaluateSpecGate(input: SpecGateInput): Promise<GateResult
     }
     if (spec.state !== 'DONE' && !section(markdown, 'Constraints').includes(independentReviewClause)) {
       findings.push(finding('SPEC_REVIEW_CONSTRAINT_MISSING', `${spec.id} must include the mandatory independent review clause in Constraints.`, `${spec.id}/spec.md`, 'Copy the canonical review clause from the Spec template and request a current Spec approval.'));
+    }
+    const documentedCriteria = new Set(acceptanceCriteria(markdown));
+    const recordedCriteria = new Set(spec.acceptanceCriteria);
+    if (spec.state !== 'DONE' && (documentedCriteria.size !== recordedCriteria.size
+      || [...recordedCriteria].some((criterion) => !documentedCriteria.has(criterion)))) {
+      findings.push(finding('SPEC_AC_METADATA_MISMATCH', `${spec.id} Acceptance Criteria differ from delivery.yaml.`,
+        `${spec.id}/spec.md`, `Use sdd spec update ${input.delivery.id} ${spec.id} --acceptance-criterion with the IDs in spec.md.`));
     }
     sourceText.push(section(markdown, 'Requirement Sources'));
     const documented = new Set(dependencies(markdown));
@@ -320,7 +336,7 @@ export async function evaluateCheckGate(input: PackGateInput & { checkSnapshot?:
   const findings = ['Tests', 'Build', 'Static Checks']
     .filter((label) => !resultsIn('Automated Verification', label).passed)
     .map((label) => finding('CHECK_EVIDENCE_MISSING', `Check requires an unambiguous ${label} PASS result.`, `${input.specId}/check.md`, `Record the current ${label} verdict under Automated Verification.`));
-  if (/<(?:核验完成后|运行 |审查后填写|真实审查者|所审查的|本 Spec 的|真实宿主|审查完成后|阻塞问题数|修复后的|最后一次|ISO-8601|运行完成后|说明本 Spec|说明接口或|仅当 AC)[^>\n]*>/.test(visible)) {
+  if (findUnfilledTemplatePlaceholder(visible)) {
     findings.push(finding('CHECK_TEMPLATE_UNFILLED', 'Check still contains unfilled template fields.', `${input.specId}/check.md`, 'Replace the generated prompts with actual evidence or document why an optional item does not apply.'));
   }
   findings.push(...(sourceGate.ok ? [] : sourceGate.findings));

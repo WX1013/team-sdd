@@ -194,7 +194,7 @@ describe('Team SDD stdio MCP server', () => {
     try {
       const tools = await client.listTools();
       expect(tools.tools.map(({ name }) => name)).toEqual(expect.arrayContaining([
-        'sdd_list', 'sdd_select_execution', 'sdd_new', 'sdd_spec_create', 'sdd_status', 'sdd_next',
+        'sdd_list', 'sdd_select_execution', 'sdd_new', 'sdd_spec_create', 'sdd_spec_update', 'sdd_spec_remove', 'sdd_status', 'sdd_next',
         'sdd_verify', 'sdd_inspect', 'sdd_doctor', 'sdd_template', 'sdd_approve', 'sdd_submit_artifact',
         'sdd_get_context', 'sdd_assess_design', 'sdd_decide_design',
       ]));

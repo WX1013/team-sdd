@@ -150,7 +150,7 @@ export class LocalEventRepository implements EventRepository {
     await assertProjectPath(this.root, path, 'file');
     await mkdir(join(path, '..'), { recursive: true });
     await assertProjectPath(this.root, path, 'file');
-    await appendFile(path, rows, 'utf8');
+    await appendFile(path, rows, { encoding: 'utf8', flush: true });
   }
 
   async read(deliveryId: DeliveryId): Promise<WorkflowEvent[]> {

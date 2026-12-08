@@ -19,6 +19,8 @@ import {
   nextInputSchema,
   selectExecutionInputSchema,
   specCreateInputSchema,
+  specUpdateInputSchema,
+  specRemoveInputSchema,
   statusInputSchema,
   submitInputSchema,
   templateInputSchema,
@@ -135,6 +137,18 @@ export function createMcpServer(workspaceRoot = process.env.CLAUDE_PROJECT_DIR |
     inputSchema: specCreateInputSchema,
     annotations: mutationAnnotations,
   }, async (input) => jsonResult(await tools.sdd_spec_create(input)));
+  server.registerTool('sdd_spec_update', {
+    title: 'Update Team SDD Spec Pack',
+    description: 'Update a Spec Pack title and dependencies or synchronize documented acceptance criteria during SPEC.',
+    inputSchema: specUpdateInputSchema,
+    annotations: mutationAnnotations,
+  }, async (input) => jsonResult(await tools.sdd_spec_update(input)));
+  server.registerTool('sdd_spec_remove', {
+    title: 'Archive Team SDD Spec Pack',
+    description: 'Remove a Spec Pack from a Delivery in SPEC and archive its files. Packs with dependents cannot be removed.',
+    inputSchema: specRemoveInputSchema,
+    annotations: { ...mutationAnnotations, destructiveHint: true },
+  }, async (input) => jsonResult(await tools.sdd_spec_remove(input)));
   server.registerTool('sdd_status', {
     title: 'Get Team SDD status',
     description: 'Read Delivery status. Omit deliveryId to select the sole unfinished Delivery.',

@@ -1,5 +1,5 @@
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { deliveryCheckPath, requirementPath } from '../../src/artifacts/artifact-store.js';
@@ -19,6 +19,27 @@ afterEach(async () => {
 });
 
 describe('Team SDD workflow service', () => {
+  it('reclaims only an expired lock owned by a dead PID on this host', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Recovery', type: 'FEATURE_CHANGE' });
+    const lock = join(root, 'sdd/deliveries', deliveryId, '.workflow-mutation.lock');
+    await mkdir(lock);
+    const owner = join(lock, 'owner.json');
+    const old = new Date(Date.now() - 70_000).toISOString();
+    await writeFile(owner, JSON.stringify({ pid: 2147483647, hostname: hostname(), createdAt: new Date().toISOString() }));
+    await expect(service.repair({ deliveryId, apply: true })).rejects.toMatchObject({ code: 'DELIVERY_MUTATION_IN_PROGRESS' });
+    await expect(access(owner)).resolves.toBeUndefined();
+    await writeFile(owner, JSON.stringify({ pid: process.pid, hostname: hostname(), createdAt: old }));
+    await expect(service.repair({ deliveryId, apply: true })).rejects.toMatchObject({ code: 'DELIVERY_MUTATION_IN_PROGRESS' });
+    await writeFile(owner, JSON.stringify({ pid: 2147483647, hostname: hostname(), createdAt: old }));
+    await expect(service.decideDesign({ deliveryId, required: false, reason: 'Test', approvedBy: 'reviewer', confirmation: 'cli-tty' }))
+      .rejects.toMatchObject({ code: 'DELIVERY_MUTATION_IN_PROGRESS', message: expect.stringContaining('repair ' + deliveryId + ' --apply') });
+    await mkdir(join(lock, '.repair-claim'));
+    await expect(service.repair({ deliveryId, apply: true })).resolves.toMatchObject({ applied: true });
+    await expect(access(lock)).rejects.toMatchObject({ code: 'ENOENT' });
+  }, 15000);
+
   it('binds approval to the previewed hash and records how it was confirmed', async () => {
     const root = await createRoot();
     const service = createSddService({ root });
@@ -35,7 +56,7 @@ describe('Team SDD workflow service', () => {
     await service.approve({ ...request, expectedHash: current.hash });
     await expect(service.previewApproval(request)).resolves.toMatchObject({ existingCurrent: true, existing: { confirmation: 'elicitation' } });
     expect(await service.events({ deliveryId })).toContainEqual(expect.objectContaining({
-      type: 'requirement.approved', metadata: { approvedBy: 'Reviewer', hash: current.hash, confirmation: 'elicitation' },
+      type: 'requirement.approved', metadata: expect.objectContaining({ approvedBy: 'Reviewer', hash: current.hash, confirmation: 'elicitation' }),
     }));
   });
 
@@ -183,6 +204,16 @@ describe('Team SDD workflow service', () => {
       deliveryId: 'DLV-001', impacts: ['public_api_change'], reason: 'Adds a public endpoint',
     })).resolves.toMatchObject({ required: false, recommendation: 'RECOMMENDED', impacts: ['public_api_change'] });
     await expect(service.getStatus({ deliveryId: 'DLV-001' })).resolves.toMatchObject({ delivery: { state: 'REQUIREMENT' } });
+  });
+
+  it('normalizes and validates Design assessment input for application initialization', async () => {
+    const root = await createRoot();
+    const service = createSddService({ root });
+    const { deliveryId } = await service.createDelivery({ title: 'Application', type: 'APPLICATION_INIT' });
+    await expect(service.assessDesign({ deliveryId, impacts: [], reason: '   ' })).rejects.toMatchObject({ code: 'DESIGN_ASSESSMENT_REASON_REQUIRED' });
+    await expect(service.assessDesign({ deliveryId, impacts: ['invalid' as never], reason: 'Reason' })).rejects.toMatchObject({ code: 'DESIGN_IMPACT_INVALID' });
+    await expect(service.assessDesign({ deliveryId, impacts: [], reason: '  Initial design  ' }))
+      .resolves.toMatchObject({ required: true, reason: 'Initial design' });
   });
 
   it('records a human Design decision as an auditable event', async () => {

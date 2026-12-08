@@ -170,6 +170,9 @@ describe('project Agent templates', () => {
     expect(workflowSkill).toContain('sdd_inspect');
     expect(workflowSkill).not.toContain('创建 Spec Pack 仍用 CLI');
     expect(specSplitSkill).toContain('sdd_spec_create');
+    expect(specSplitSkill).toContain('sdd_spec_update');
+    expect(specSplitSkill).toContain('sdd_spec_remove');
+    expect(specSplitSkill).toContain('sdd submit <Delivery ID> spec`');
     expect(specSplitSkill).not.toContain('当前 MCP 没有创建 Pack 的工具');
   });
 });

@@ -390,20 +390,25 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
   program.command('verify [deliveryId]')
     .addOption(new Option('--hook', 'run repository Hook verification').conflicts('ci'))
     .addOption(new Option('--ci', 'run repository CI verification').conflicts('hook'))
+    .option('--strict-active', 'require every Delivery to be complete in CI')
     .option('--json')
-    .action(async (deliveryId: string | undefined, options: { hook?: boolean; ci?: boolean; json?: boolean }) => {
+    .action(async (deliveryId: string | undefined, options: { hook?: boolean; ci?: boolean; strictActive?: boolean; json?: boolean }) => {
       const mode = options.hook ? 'hook' : options.ci ? 'ci' : undefined;
+      if (options.strictActive && mode !== 'ci') throw new Error('--strict-active requires --ci');
       if (mode) {
         if (deliveryId) throw new Error(`${displayState(mode)} repository verification does not accept a Delivery ID`);
-        const result = await service.verifyRepository({ mode });
+        const result = await service.verifyRepository({ mode, strictActive: options.strictActive });
         const label = mode === 'hook' ? 'Hook' : 'CI';
-        if (result.ok) {
-          stdout += options.json ? writeJson(result) : `${label} repository verification passed.\n`;
-          return;
+        if (!result.ok) exitCode = 2;
+        if (options.json) {
+          stdout += writeJson(result);
+        } else {
+          const errors = result.findings.filter((entry) => entry.severity !== 'info');
+          const info = result.findings.filter((entry) => entry.severity === 'info');
+          if (result.ok) stdout += `${label} repository verification passed.\n`;
+          else stderr += `${displayFindings(mode === 'ci' ? 'CI 阻塞' : 'Hook repository verification failed.', errors)}\n`;
+          if (info.length) stdout += `${displayFindings('进行中（信息）', info)}\n`;
         }
-        exitCode = 2;
-        if (options.json) stdout += writeJson(result);
-        else stderr += `${displayFindings(`${label} repository verification failed.`, result.findings)}\n`;
         return;
       }
       if (!deliveryId) throw new Error('Delivery ID is required for normal verification');
@@ -498,7 +503,7 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
   });
   config.command('set <setting> <strategy>').option('--json').action(async (setting, strategy, options: { json?: boolean }) => {
     let updated;
-    if (setting === 'execution.strategy' || setting === 'execution.delegation') updated = await service.setExecutionStrategy({ strategy: parseExecutionStrategy(strategy) });
+    if (setting === 'execution.strategy' || setting === 'execution.delegation') updated = await service.setExecutionDefaults({ delegation: parseExecutionStrategy(strategy) });
     else if (setting === 'execution.method' && (executionMethods as readonly string[]).includes(strategy)) updated = await service.setExecutionDefaults({ method: strategy as ExecutionMethod });
     else if (setting === 'checks.preset' && (checkPresetNames as readonly string[]).includes(strategy)) updated = await service.setCheckPreset({ preset: strategy as CheckPreset });
     else throw new Error(`Use execution.method (superpowers|native), execution.delegation (auto|inline|subagent), checks.preset (${checkPresetNames.join('|')}), or the legacy execution.strategy alias`);
@@ -556,8 +561,27 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
       stdout += `Created ${specId} for ${deliveryId}.\n`;
     });
 
+  spec.command('update <deliveryId> <specId>')
+    .option('--title <title>')
+    .addOption(new Option('--depends-on <specIds...>').conflicts('clearDependencies'))
+    .option('--clear-dependencies')
+    .option('--acceptance-criterion <criteria...>')
+    .action(async (deliveryId, specId, options) => {
+      await service.updateSpecPack({
+        deliveryId: parseDeliveryId(deliveryId), id: specId, title: options.title,
+        dependencies: options.clearDependencies ? [] : options.dependsOn, acceptanceCriteria: options.acceptanceCriterion,
+      });
+      stdout += `Updated ${specId} for ${deliveryId}.\n`;
+    });
+
+  spec.command('remove <deliveryId> <specId>')
+    .action(async (deliveryId, specId) => {
+      await service.removeSpecPack({ deliveryId: parseDeliveryId(deliveryId), id: specId });
+      stdout += `Archived ${specId} for ${deliveryId}.\n`;
+    });
+
   program.command('submit <deliveryId> <kind>')
-    .option('--spec <specId>')
+    .option('--spec <specId>', 'Spec Pack ID for Plan or Spec Check')
     .option('--tests <items...>')
     .option('--build <command>')
     .option('--static-check <items...>')
@@ -707,9 +731,10 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
 
   program.command('ui')
     .description('Start local read-only real-time SDD visualizer')
-    .option('--port <port>', 'Port to listen on (127.0.0.1 only)')
+    .option('--port <port>', 'Port to listen on')
+    .option('--host <host>', 'Listening hostname or IP (default 127.0.0.1)')
     .option('--no-open', 'Do not automatically open the browser')
-    .action(async (options: { port?: string; open?: boolean }) => {
+    .action(async (options: { port?: string; host?: string; open?: boolean }) => {
       const explicitPort = options.port !== undefined;
       let port = 4173;
       if (explicitPort) {
@@ -720,16 +745,7 @@ export async function runCli(args: string[], root = process.cwd(), dependencies:
         port = parsed;
       }
 
-      let handle: UiServerHandle;
-      try {
-        handle = await startUiServer({ root, port });
-      } catch (error: unknown) {
-        if (!explicitPort && (error as NodeJS.ErrnoException).code === 'EADDRINUSE') {
-          handle = await startUiServer({ root, port: 0 });
-        } else {
-          throw error;
-        }
-      }
+      const handle = await startUiServer({ root, ...(explicitPort ? { port } : {}), host: options.host });
 
       const startupMessage = `Team SDD 只读实时可视化已启动：${handle.url}\n监听工作目录：${root}\n按 Ctrl+C 停止服务。\n`;
       if (dependencies.waitForUiShutdown) {

@@ -193,7 +193,7 @@ describe('Team SDD Skill Evals benchmark', () => {
     await tools.sdd_approve({ root, deliveryId: 'DLV-105', artifact: 'spec', approvedBy: 'lead' });
 
     await expect(tools.sdd_submit_artifact({
-      root, deliveryId: 'DLV-105', kind: 'spec', specId: 'SP-001',
+      root, deliveryId: 'DLV-105', kind: 'spec',
     })).resolves.toMatchObject({
       ok: false,
       findings: expect.arrayContaining([expect.objectContaining({ code: 'SPEC_REVIEW_CONSTRAINT_MISSING' })]),
@@ -202,7 +202,7 @@ describe('Team SDD Skill Evals benchmark', () => {
     await writeFile(spPath, withReq, 'utf8');
     await tools.sdd_approve({ root, deliveryId: 'DLV-105', artifact: 'spec', approvedBy: 'lead' });
     await expect(tools.sdd_submit_artifact({
-      root, deliveryId: 'DLV-105', kind: 'spec', specId: 'SP-001',
+      root, deliveryId: 'DLV-105', kind: 'spec',
     })).resolves.toMatchObject({ ok: true, data: { accepted: true, deliveryState: 'EXECUTION' } });
   });
 
@@ -265,7 +265,7 @@ describe('Team SDD Skill Evals benchmark', () => {
       kind: 'check',
       specId: 'SP-001',
       capabilities: { subagents: false },
-      evidence: { tests: ['npm test'], build: 'npm run build', staticChecks: ['npm run typecheck'] },
+      evidence: { tests: ['npm test PASS'], build: 'npm run build PASS', staticChecks: ['npm run typecheck PASS'] },
     })).resolves.toMatchObject({
       ok: false,
       findings: expect.arrayContaining([
