@@ -17,20 +17,28 @@
 ### 前置条件
 
 - Node.js 22.12 或更高版本。
-- 能访问团队 Nexus。首次使用时，在个人 `~/.npmrc` 配置一次团队 Registry：
-
-```ini
-@zbp:registry=https://nexus.zyzbp.cn/repository/npm-group/
-```
-
+- 能访问团队 Nexus 的 `npm-group` 仓库。如果需要认证，请使用团队提供的凭据。
 - 推荐在 Git 仓库中使用。Team SDD 会安装 Git Hook；不在 Git 仓库中时跳过这一步，其他功能不受影响。
 
 ### 通用安装（推荐）
 
-在目标项目根目录运行一次，不必先选 Agent：
+在目标项目根目录复制运行下面这段命令，不必先选 Agent。第一行让 npm 把 `@zbp` 的 Registry 写入用户配置，只需运行一次。第二行初始化当前项目。
+
+```bash
+npm config set @zbp:registry=https://nexus.zyzbp.cn/repository/npm-group/ --location=user &&
+  npx @zbp/sdd init --install
+```
+
+如果项目的 `.npmrc` 或你的用户配置已经为 `@zbp` 指定了团队 Registry，直接运行安装命令即可。
 
 ```bash
 npx @zbp/sdd init --install
+```
+
+团队可以把下面这行提交到业务项目的 `.npmrc`。成员克隆项目后即可直接运行安装命令，认证凭据继续由用户配置或 CI Secret 提供。
+
+```ini
+@zbp:registry=https://nexus.zyzbp.cn/repository/npm-group/
 ```
 
 这条命令会完成以下工作：
